@@ -1,5 +1,6 @@
+from collections.abc import AsyncIterator
 from decimal import Decimal
-from typing import Annotated, AsyncIterator
+from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
