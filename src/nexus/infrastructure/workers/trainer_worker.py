@@ -65,9 +65,7 @@ async def process_single_training_job(
         return job
 
     dataset = (
-        await session.execute(
-            select(TrainingDataset).where(TrainingDataset.id == job.dataset_id)
-        )
+        await session.execute(select(TrainingDataset).where(TrainingDataset.id == job.dataset_id))
     ).scalar_one_or_none()
     if dataset is None or not dataset.is_validated:
         job.status = JobStatus.FAILED.value
@@ -79,7 +77,14 @@ async def process_single_training_job(
     job.progress_pct = 0
     await session.flush()
 
-    total_epochs = int(job.hyperparameters.get("epochs", 3) or 3)
+    raw_epochs = job.hyperparameters.get("epochs", 3)
+    if isinstance(raw_epochs, bool):
+        total_epochs = int(raw_epochs)
+    elif isinstance(raw_epochs, (int, float, str)):
+        total_epochs = int(raw_epochs)
+    else:
+        total_epochs = 3
+        
     epoch_history: list[dict[str, float]] = []
 
     try:

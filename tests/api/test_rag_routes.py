@@ -78,7 +78,7 @@ async def test_rag_ingest_hybrid_search_and_cited_query(api_client: AsyncClient)
 
     with patch(
         "nexus.services.rag_service.ModelRouter.complete",
-        new=AsyncMock(return_value=fake_completion)
+        new=AsyncMock(return_value=fake_completion),
     ):
         query_res = await api_client.post(
             "/api/v1/rag/query",

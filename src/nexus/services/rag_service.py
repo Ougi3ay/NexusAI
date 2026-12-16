@@ -76,9 +76,7 @@ class RAGService:
             chunks_created=len(text_chunks),
         )
 
-    async def search(
-        self, *, user_id: UUID, request: SearchQueryRequest
-    ) -> list[SearchResultItem]:
+    async def search(self, *, user_id: UUID, request: SearchQueryRequest) -> list[SearchResultItem]:
         query_vec = (await self._embedder.embed_texts([request.query]))[0]
         ts_vector = func.to_tsvector("english", DocumentChunk.content)
         ts_query = func.plainto_tsquery("english", request.query)
@@ -87,10 +85,8 @@ class RAGService:
 
         keyword_weight = 1.0 - request.vector_weight
         hybrid_score = (
-            cast(request.vector_weight, Float) 
-            * vector_sim 
-            + cast(keyword_weight, Float) 
-            * fts_score
+            cast(request.vector_weight, Float) * vector_sim
+            + cast(keyword_weight, Float) * fts_score
         ).label("hybrid_score")
 
         stmt = (

@@ -13,8 +13,8 @@ from nexus.core.domain.training import (
     TrainingJobCreate,
 )
 from nexus.infrastructure.db.models import TrainingDataset, TrainingJob
-from nexus.services.training_service import DatasetValidationError, TrainingService
 from nexus.infrastructure.workers.trainer_worker import process_single_training_job
+from nexus.services.training_service import DatasetValidationError, TrainingService
 
 
 class _MemoryJobQueue:
@@ -139,8 +139,9 @@ async def test_dataset_validation_and_worker_completion() -> None:
     assert completed.status == JobStatus.COMPLETED.value
     assert completed.progress_pct == 100
     assert completed.artifact_uri is not None
-    assert len(completed.metrics.get("history", [])) == 2
-
+    history = completed.metrics.get("history", [])
+    assert isinstance(history, list)
+    assert len(history) == 2
 
 @pytest.mark.asyncio
 async def test_worker_respects_cancellation_request() -> None:

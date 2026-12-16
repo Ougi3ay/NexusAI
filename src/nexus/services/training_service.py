@@ -92,9 +92,7 @@ class TrainingService:
         await self._session.refresh(dataset)
         return _to_dataset_response(dataset)
 
-    async def submit_job(
-        self, *, user_id: UUID, payload: TrainingJobCreate
-    ) -> TrainingJobResponse:
+    async def submit_job(self, *, user_id: UUID, payload: TrainingJobCreate) -> TrainingJobResponse:
         ds_stmt = select(TrainingDataset).where(
             TrainingDataset.id == payload.dataset_id,
             TrainingDataset.user_id == user_id,

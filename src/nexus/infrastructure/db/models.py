@@ -260,6 +260,7 @@ class Message(Base, TimestampMixin):
 
     conversation: Mapped[Conversation] = relationship(back_populates="messages")
 
+
 class Document(Base, TimestampMixin):
     """Ingested knowledge document owned by a user."""
 
@@ -288,6 +289,7 @@ class Document(Base, TimestampMixin):
         order_by="DocumentChunk.chunk_index",
     )
 
+
 class DocumentChunk(Base, TimestampMixin):
     """Chunked text segment with pgvector embedding for semantic and hybrid retrieval."""
 
@@ -312,6 +314,7 @@ class DocumentChunk(Base, TimestampMixin):
     )
 
     document: Mapped[Document] = relationship(back_populates="chunks")
+
 
 class TrainingDataset(Base, TimestampMixin):
     """Validated instruction/chat fine-tuning dataset owned by a user."""
