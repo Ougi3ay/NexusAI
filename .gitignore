@@ -1,0 +1,22 @@
+# Python & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Secrets & environment files
+.env
+.env.*
+!.env.example
+
+# Local runtime / test cookies
+cookies.txt
+stale_cookies.txt
+docker-compose.override.yml
