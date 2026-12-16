@@ -19,6 +19,10 @@ class Settings(BaseSettings):
     environment: Literal["development", "staging", "production"] = "development"
     debug: bool = False
 
+    redis_url: str = Field(
+        default="redis://localhost:6379/0",
+        description="Redis URL"
+    )
     # PostgreSQL + pgvector async connection
     database_url: str = Field(
         default="postgresql+asyncpg://nexus:nexus@localhost:5432/nexus_db",

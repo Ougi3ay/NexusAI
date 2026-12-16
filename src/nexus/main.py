@@ -10,6 +10,7 @@ from nexus.api.v1.chat import router as chat_router
 from nexus.api.v1.models import router as models_router
 from nexus.api.v1.rag import router as rag_router
 from nexus.api.v1.tools import router as tools_router
+from nexus.api.v1.training import router as training_router
 from nexus.core.config import get_settings
 from nexus.infrastructure.db.session import dispose_engine, get_engine
 
@@ -43,6 +44,7 @@ def create_app() -> FastAPI:
     app.include_router(agent_router, prefix="/api/v1")
     app.include_router(tools_router, prefix="/api/v1")
     app.include_router(rag_router, prefix="/api/v1")
+    app.include_router(training_router, prefix="/api/v1")
     return app
 
 
