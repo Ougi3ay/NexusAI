@@ -75,9 +75,7 @@ def build_agent_graph(
         latest_user_text = ""
         for msg in reversed(state["messages"]):
             if isinstance(msg, HumanMessage):
-                latest_user_text = (
-                    msg.content if isinstance(msg.content, str) else str(msg.content)
-                )
+                latest_user_text = msg.content if isinstance(msg.content, str) else str(msg.content)
                 break
 
         matched_keyword = next(

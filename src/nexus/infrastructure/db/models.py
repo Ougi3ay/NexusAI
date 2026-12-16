@@ -199,6 +199,7 @@ class LLMUsageLog(Base):
         nullable=False,
     )
 
+
 class Conversation(Base, TimestampMixin):
     """Conversation thread owned by a user."""
 
@@ -255,9 +256,7 @@ class Message(Base, TimestampMixin):
     )
     prompt_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     completion_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    cost_usd: Mapped[Decimal] = mapped_column(
-        Numeric(12, 6), default=Decimal("0"), nullable=False
-    )
+    cost_usd: Mapped[Decimal] = mapped_column(Numeric(12, 6), default=Decimal("0"), nullable=False)
 
     conversation: Mapped[Conversation] = relationship(back_populates="messages")
 
