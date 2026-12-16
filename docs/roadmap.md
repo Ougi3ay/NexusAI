@@ -4,8 +4,8 @@
 
 ## Development Phases
 
-- [ ] **Phase 1: Project Foundation** — Repository structure, `pyproject.toml`, `docker-compose.yml` (PostgreSQL + `pgvector`, Redis, MinIO), Pydantic settings, async SQLAlchemy + Alembic, auth/RBAC, health checks, and baseline tests.
-- [ ] **Phase 2: LLM Engine** — Centralized Model Registry, Fernet-encrypted API key vault, LangChain adapters (OpenAI, Google Gemini, Anthropic Claude, OpenRouter, Hugging Face, Ollama), capability metadata, health checks, retries, fallbacks, and token/cost tracking.
+- [x] **Phase 1: Project Foundation** — Repository structure, `pyproject.toml`, `docker-compose.yml` (PostgreSQL + `pgvector`, Redis, MinIO), Pydantic settings, async SQLAlchemy + Alembic, auth/RBAC, health checks, and baseline tests.
+- [x] **Phase 2: LLM Engine** — Centralized Model Registry, Fernet-encrypted API key vault, LangChain adapters (OpenAI, Google Gemini, Anthropic Claude, OpenRouter, Hugging Face, Ollama), capability metadata, health checks, retries, fallbacks, and token/cost tracking.
 - [ ] **Phase 3: Conversation Engine** — Thread and message persistence, dynamic context window management, system prompt configuration, and Server-Sent Events (SSE) token streaming.
 - [ ] **Phase 4: Agent Runtime** — Stateful LangGraph `StateGraph` execution runtime, PostgreSQL checkpointing, execution limits (max steps/tokens), error recovery, and human-in-the-loop interrupts.
 - [ ] **Phase 5: Tool Engine** — Dynamic tool registry with Pydantic input/output schemas, RBAC permission policies, HTTP/web search/file/database tools, isolated Docker Python sandbox, and audit logging.
