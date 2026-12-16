@@ -191,3 +191,53 @@ async def stream_chat(
         yield "data: [DONE]\n\n"
 
     return StreamingResponse(_event_generator(), media_type="text/event-stream")
+
+@router.get("/providers", response_model=list[ProviderResponse])
+async def list_providers(
+    current_user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> list[ProviderResponse]:
+    stmt = (
+        select(LLMProvider)
+        .where((LLMProvider.user_id == current_user.id) | (LLMProvider.user_id.is_(None)))
+        .order_by(LLMProvider.id.desc())
+    )
+    providers = (await session.execute(stmt)).scalars().all()
+    return [
+        ProviderResponse(
+            id=p.id,
+            name=ProviderType(p.name),
+            base_url=p.base_url,
+            is_active=p.is_active,
+            is_healthy=p.is_healthy,
+        )
+        for p in providers
+    ]
+
+
+@router.get("", response_model=list[ModelResponse])
+async def list_models(
+    current_user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> list[ModelResponse]:
+    stmt = (
+        select(LLMModel)
+        .join(LLMProvider, LLMModel.provider_id == LLMProvider.id)
+        .where((LLMProvider.user_id == current_user.id) | (LLMProvider.user_id.is_(None)))
+        .order_by(LLMModel.id.desc())
+    )
+    models = (await session.execute(stmt)).scalars().all()
+    return [
+        ModelResponse(
+            id=m.id,
+            provider_id=m.provider_id,
+            model_identifier=m.model_identifier,
+            display_name=m.display_name,
+            capabilities=m.capabilities,
+            input_cost_per_1k=m.input_cost_per_1k,
+            output_cost_per_1k=m.output_cost_per_1k,
+            fallback_model_id=m.fallback_model_id,
+            is_active=m.is_active,
+        )
+        for m in models
+    ]

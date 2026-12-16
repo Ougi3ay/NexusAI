@@ -8,6 +8,10 @@ from langchain_openai import ChatOpenAI
 from nexus.core.domain.llm import ProviderType
 
 OPENROUTER_DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
+OPENROUTER_DEFAULT_HEADERS = {
+    "HTTP-Referer": "https://nexus.local",
+    "X-Title": "Nexus AI",
+}
 
 
 class UnsupportedProviderError(ValueError):
@@ -44,6 +48,7 @@ def build_chat_model(
                 model=model_identifier,
                 api_key=api_key,
                 base_url=base_url or OPENROUTER_DEFAULT_BASE_URL,
+                default_headers=OPENROUTER_DEFAULT_HEADERS,
                 temperature=temperature,
                 max_tokens=max_tokens,
                 timeout=timeout_seconds,
