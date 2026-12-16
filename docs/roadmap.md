@@ -8,7 +8,7 @@
 - [x] **Phase 2: LLM Engine** — Centralized Model Registry, Fernet-encrypted API key vault, LangChain adapters (OpenAI, Google Gemini, Anthropic Claude, OpenRouter, Hugging Face, Ollama), capability metadata, health checks, retries, fallbacks, and token/cost tracking.
 - [x] **Phase 3: Conversation Engine** — Thread and message persistence, dynamic context window management, system prompt configuration, and Server-Sent Events (SSE) token streaming.
 - [x] **Phase 4: Agent Runtime** — Stateful LangGraph `StateGraph` execution runtime, PostgreSQL checkpointing, execution limits (max steps/tokens), error recovery, and human-in-the-loop interrupts.
-- [ ] **Phase 5: Tool Engine** — Dynamic tool registry with Pydantic input/output schemas, RBAC permission policies, HTTP/web search/file/database tools, isolated Docker Python sandbox, and audit logging.
+- [x] **Phase 5: Tool Engine** — Dynamic tool registry with Pydantic input/output schemas, RBAC permission policies, HTTP/web search/file/database tools, isolated Docker Python sandbox, and audit logging.
 - [ ] **Phase 6: Memory Engine** — Redis working memory, automated episodic conversation summarization, semantic long-term memory (`pgvector`), TTL expiration, and user-scoped memory controls.
 - [ ] **Phase 7: Knowledge Engine & RAG** — Async document ingestion (PDF, DOCX, Markdown, Web), semantic chunking, embedding generation, hybrid search (`pgvector` + `tsvector`), reranking, metadata filters, versioning, and source citations.
 - [ ] **Phase 8: Reasoning & Planning Engine** — Plan-and-Execute LangGraph workflows, task decomposition, observation evaluation, dynamic replanning on tool failures, and structured reasoning traces.
