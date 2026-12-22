@@ -7,10 +7,10 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from nexus.api.v1.training import get_job_queue
-from nexus.infrastructure.workers.queue import JobQueue
-from nexus.infrastructure.workers.trainer_worker import process_single_training_job
 from nexus.main import app
+from nexus.modules.training.queue import JobQueue
+from nexus.modules.training.router import get_job_queue
+from nexus.modules.training.worker import process_single_training_job
 
 
 class _InMemoryQueue(JobQueue):

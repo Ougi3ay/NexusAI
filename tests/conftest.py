@@ -9,10 +9,16 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from nexus.core.config import get_settings
-from nexus.infrastructure.db.models import Base
-from nexus.infrastructure.db.session import get_db_session
 from nexus.main import create_app
+from nexus.modules.auth import models as _auth_models  # noqa: F401
+from nexus.modules.chat import models as _chat_models  # noqa: F401
+from nexus.modules.models import models as _model_models  # noqa: F401
+from nexus.modules.observability import models as _obs_models  # noqa: F401
+from nexus.modules.rag import models as _rag_models  # noqa: F401
+from nexus.modules.training import models as _training_models  # noqa: F401
+from nexus.shared.config import get_settings
+from nexus.shared.db.base import Base
+from nexus.shared.db.session import get_db_session
 
 
 @pytest.fixture(scope="session", autouse=True)

@@ -5,23 +5,24 @@ from uuid import uuid4
 import pytest
 from pydantic import BaseModel
 
-from nexus.core.domain.tool import (
-    ToolExecutionRequest,
-    ToolPermissionPolicy,
-    ToolRiskLevel,
-)
-from nexus.infrastructure.db.models import AuditLog, User
-from nexus.infrastructure.tools.http_tool import (
+from nexus.modules.auth.models import User
+from nexus.modules.observability.models import AuditLog
+from nexus.modules.tools.http_tool import (
     DisallowedUrlError,
     HttpRequestInput,
     execute_http_request,
 )
-from nexus.infrastructure.tools.python_sandbox import (
+from nexus.modules.tools.python_sandbox import (
     CodeSafetyError,
     PythonSandboxInput,
     run_python_sandbox,
 )
-from nexus.services.tool_registry import RegisteredTool, ToolRegistry
+from nexus.modules.tools.registry import RegisteredTool, ToolRegistry
+from nexus.modules.tools.schemas import (
+    ToolExecutionRequest,
+    ToolPermissionPolicy,
+    ToolRiskLevel,
+)
 
 
 def _make_user(role: str = "user") -> User:

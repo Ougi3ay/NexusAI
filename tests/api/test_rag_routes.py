@@ -5,7 +5,7 @@ from uuid import uuid4
 import pytest
 from httpx import AsyncClient
 
-from nexus.core.domain.llm import CompletionResult, ProviderType, UsageSummary
+from nexus.modules.models.schemas import CompletionResult, ProviderType, UsageSummary
 
 
 async def _auth_headers(api_client: AsyncClient, email: str) -> dict[str, str]:
@@ -77,7 +77,7 @@ async def test_rag_ingest_hybrid_search_and_cited_query(api_client: AsyncClient)
     )
 
     with patch(
-        "nexus.services.rag_service.ModelRouter.complete",
+        "nexus.modules.models.router.ModelRouter.complete",
         new=AsyncMock(return_value=fake_completion),
     ):
         query_res = await api_client.post(

@@ -1,4 +1,6 @@
 import asyncio
+import importlib
+import pkgutil
 from logging.config import fileConfig
 
 from alembic import context
@@ -6,19 +8,36 @@ from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
-from nexus.core.config import get_settings
-from nexus.infrastructure.db import models  # noqa: F401 - registers all ORM models
-from nexus.infrastructure.db.models import Base
+import nexus.modules as nexus_modules
+from nexus.shared.config import get_settings
+from nexus.shared.db.base import Base
 
 config = context.config
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
+
+def _register_module_models() -> None:
+    """Import models.py from each module package under nexus.modules."""
+    for module_info in pkgutil.iter_modules(nexus_modules.__path__):
+        if not module_info.ispkg:
+            continue
+        target = f"nexus.modules.{module_info.name}.models"
+        try:
+            importlib.import_module(target)
+        except ModuleNotFoundError as exc:
+            # Ignore only when the module itself has no models.py; re-raise broken imports.
+            if exc.name != target:
+                raise
+
+
+_register_module_models()
 target_metadata = Base.metadata
 
 
 def get_url() -> str:
+    """Resolve the async database URL from application settings."""
     return get_settings().database_url
 
 
@@ -35,6 +54,7 @@ def run_migrations_offline() -> None:
 
 
 def do_run_migrations(connection: Connection) -> None:
+    """Configure Alembic context with an active connection and run migrations."""
     context.configure(connection=connection, target_metadata=target_metadata)
     with context.begin_transaction():
         context.run_migrations()
@@ -42,7 +62,7 @@ def do_run_migrations(connection: Connection) -> None:
 
 async def run_async_migrations() -> None:
     """Run migrations in 'online' async mode."""
-    configuration = config.get_section(config.config_ini_section, {})
+    configuration = config.get_section(config.config_ini_section, {}) or {}
     configuration["sqlalchemy.url"] = get_url()
 
     connectable = async_engine_from_config(
@@ -51,10 +71,11 @@ async def run_async_migrations() -> None:
         poolclass=pool.NullPool,
     )
 
-    async with connectable.connect() as connection:
-        await connection.run_sync(do_run_migrations)
-
-    await connectable.dispose()
+    try:
+        async with connectable.connect() as connection:
+            await connection.run_sync(do_run_migrations)
+    finally:
+        await connectable.dispose()
 
 
 def run_migrations_online() -> None:

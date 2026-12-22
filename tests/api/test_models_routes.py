@@ -84,7 +84,7 @@ async def test_api_complete_with_fallback_and_cost(api_client: AsyncClient) -> N
     )
 
     with patch(
-        "nexus.services.model_router.build_chat_model",
+        "nexus.modules.models.service.build_chat_model",
         side_effect=[failing_chat, fallback_chat],
     ):
         res = await api_client.post(
@@ -139,7 +139,7 @@ async def test_api_stream_sse_endpoint(api_client: AsyncClient) -> None:
     fake_chat = MagicMock()
     fake_chat.astream = _fake_astream
 
-    with patch("nexus.services.model_router.build_chat_model", return_value=fake_chat):
+    with patch("nexus.modules.models.service.build_chat_model", return_value=fake_chat):
         async with api_client.stream(
             "POST",
             "/api/v1/models/stream",

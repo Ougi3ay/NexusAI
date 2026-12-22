@@ -5,16 +5,16 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from nexus.core.domain.training import (
+from nexus.modules.training.models import TrainingDataset, TrainingJob
+from nexus.modules.training.schemas import (
     DatasetRegisterRequest,
     FineTuneMethod,
     Hyperparameters,
     JobStatus,
     TrainingJobCreate,
 )
-from nexus.infrastructure.db.models import TrainingDataset, TrainingJob
-from nexus.infrastructure.workers.trainer_worker import process_single_training_job
-from nexus.services.training_service import DatasetValidationError, TrainingService
+from nexus.modules.training.service import DatasetValidationError, TrainingService
+from nexus.modules.training.worker import process_single_training_job
 
 
 class _MemoryJobQueue:
@@ -142,6 +142,7 @@ async def test_dataset_validation_and_worker_completion() -> None:
     history = completed.metrics.get("history", [])
     assert isinstance(history, list)
     assert len(history) == 2
+
 
 @pytest.mark.asyncio
 async def test_worker_respects_cancellation_request() -> None:

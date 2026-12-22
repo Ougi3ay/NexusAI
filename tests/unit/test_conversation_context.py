@@ -2,8 +2,8 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import uuid4
 
-from nexus.infrastructure.db.models import Message
-from nexus.services.conversation import build_context_window
+from nexus.modules.chat.models import Message
+from nexus.modules.chat.service import build_context_window
 
 
 def _make_message(role: str, content: str, index: int = 0) -> Message:

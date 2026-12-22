@@ -2,8 +2,8 @@ import math
 
 import pytest
 
-from nexus.infrastructure.rag.chunker import chunk_text
-from nexus.infrastructure.rag.embeddings import DeterministicHashEmbeddingProvider
+from nexus.modules.rag.chunker import chunk_text
+from nexus.modules.rag.embeddings import DeterministicHashEmbeddingProvider
 
 
 def test_chunk_text_creates_overlapping_chunks() -> None:

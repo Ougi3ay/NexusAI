@@ -5,7 +5,7 @@ from httpx import AsyncClient
 from langchain_core.messages import AIMessage
 from langgraph.checkpoint.memory import MemorySaver
 
-from nexus.services.agent_orchestrator import AgentOrchestrator
+from nexus.modules.agent.orchestrator import AgentOrchestrator
 
 
 async def _auth_headers(api_client: AsyncClient, email: str) -> dict[str, str]:
@@ -69,7 +69,7 @@ async def test_agent_run_and_hitl_resume_via_api(api_client: AsyncClient) -> Non
 
     with (
         patch.object(AgentOrchestrator, "__init__", _patched_init),
-        patch("nexus.services.model_router.build_chat_model", return_value=fake_chat),
+        patch("nexus.modules.models.service.build_chat_model", return_value=fake_chat),
     ):
         run_res = await api_client.post(
             "/api/v1/agent/run",

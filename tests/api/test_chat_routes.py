@@ -53,7 +53,7 @@ async def test_conversation_crud_and_multi_turn_message(api_client: AsyncClient)
     model_id = await _setup_model(api_client, headers)
 
     create_res = await api_client.post(
-        "/api/v1/conversations",
+        "/api/v1/chat/conversations",
         json={
             "title": "Design Session",
             "default_model_id": model_id,
@@ -72,9 +72,9 @@ async def test_conversation_crud_and_multi_turn_message(api_client: AsyncClient)
         )
     )
 
-    with patch("nexus.services.model_router.build_chat_model", return_value=fake_chat):
+    with patch("nexus.modules.models.service.build_chat_model", return_value=fake_chat):
         msg_res = await api_client.post(
-            f"/api/v1/conversations/{conv_id}/messages",
+            f"/api/v1/chat/conversations/{conv_id}/messages",
             json={"content": "How should I access PostgreSQL?"},
             headers=headers,
         )
@@ -85,11 +85,11 @@ async def test_conversation_crud_and_multi_turn_message(api_client: AsyncClient)
     assert msg_body["assistant_message"]["role"] == "assistant"
     assert msg_body["assistant_message"]["content"] == "Use asyncpg with SQLAlchemy 2.0."
 
-    detail_res = await api_client.get(f"/api/v1/conversations/{conv_id}", headers=headers)
+    detail_res = await api_client.get(f"/api/v1/chat/conversations/{conv_id}", headers=headers)
     assert detail_res.status_code == 200
     assert len(detail_res.json()["messages"]) == 2
 
-    del_res = await api_client.delete(f"/api/v1/conversations/{conv_id}", headers=headers)
+    del_res = await api_client.delete(f"/api/v1/chat/conversations/{conv_id}", headers=headers)
     assert del_res.status_code == 204
 
 
@@ -99,14 +99,16 @@ async def test_conversation_user_isolation(api_client: AsyncClient) -> None:
     other_headers = await _auth_headers(api_client, "other@nexus.ai")
 
     create_res = await api_client.post(
-        "/api/v1/conversations",
+        "/api/v1/chat/conversations",
         json={"title": "Private Thread"},
         headers=owner_headers,
     )
     assert create_res.status_code == 201
     conv_id = create_res.json()["id"]
 
-    forbidden_get = await api_client.get(f"/api/v1/conversations/{conv_id}", headers=other_headers)
+    forbidden_get = await api_client.get(
+        f"/api/v1/chat/conversations/{conv_id}", headers=other_headers
+    )
     assert forbidden_get.status_code == 404
 
 
@@ -116,7 +118,7 @@ async def test_conversation_stream_messages(api_client: AsyncClient) -> None:
     model_id = await _setup_model(api_client, headers)
 
     create_res = await api_client.post(
-        "/api/v1/conversations",
+        "/api/v1/chat/conversations",
         json={"default_model_id": model_id},
         headers=headers,
     )
@@ -129,10 +131,10 @@ async def test_conversation_stream_messages(api_client: AsyncClient) -> None:
     fake_chat = MagicMock()
     fake_chat.astream = _fake_astream
 
-    with patch("nexus.services.model_router.build_chat_model", return_value=fake_chat):
+    with patch("nexus.modules.models.service.build_chat_model", return_value=fake_chat):
         async with api_client.stream(
             "POST",
-            f"/api/v1/conversations/{conv_id}/messages/stream",
+            f"/api/v1/chat/conversations/{conv_id}/messages/stream",
             json={"content": "Stream a reply"},
             headers=headers,
         ) as response:
@@ -148,5 +150,5 @@ async def test_conversation_stream_messages(api_client: AsyncClient) -> None:
     assert "".join(deltas) == "Streamed response"
     assert len(done_events) == 1
 
-    detail_res = await api_client.get(f"/api/v1/conversations/{conv_id}", headers=headers)
+    detail_res = await api_client.get(f"/api/v1/chat/conversations/{conv_id}", headers=headers)
     assert len(detail_res.json()["messages"]) == 2

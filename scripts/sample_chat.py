@@ -1,5 +1,6 @@
 import sys
 import uuid
+
 import httpx
 
 API_BASE_URL = "http://localhost:8000"
@@ -23,7 +24,9 @@ def main() -> None:
         models_res.raise_for_status()
         models = models_res.json()
         if not models:
-            print("No models registered. Add an OpenRouter provider & model first.", file=sys.stderr)
+            print(
+                "No models registered. Add an OpenRouter provider & model first.", file=sys.stderr
+            )
             sys.exit(1)
 
         selected_model = next(
@@ -31,7 +34,9 @@ def main() -> None:
             models[0],
         )
         model_id = selected_model["id"]
-        print(f"Using model: {selected_model['display_name']} ({selected_model['model_identifier']})\n")
+        print(
+            f"Using model: {selected_model['display_name']} ({selected_model['model_identifier']})\n"
+        )
 
         # 3. Direct stateless completion test (/api/v1/models/complete)
         complete_res = client.post(

@@ -5,8 +5,10 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from nexus.core.security import generate_refresh_token, hash_password
-from nexus.infrastructure.db.models import Conversation, Memory, Message, RefreshToken, User
+from nexus.modules.auth.models import RefreshToken, User
+from nexus.modules.chat.models import Conversation, Message
+from nexus.modules.observability.models import Memory
+from nexus.shared.security import generate_refresh_token, hash_password
 
 
 @pytest.mark.asyncio

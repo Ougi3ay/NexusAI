@@ -4,8 +4,8 @@ from uuid import uuid4
 import jwt
 import pytest
 
-from nexus.core.config import get_settings
-from nexus.core.security import (
+from nexus.shared.config import get_settings
+from nexus.shared.security import (
     InvalidTokenError,
     SecretDecryptionError,
     create_access_token,

@@ -6,20 +6,20 @@ from uuid import uuid4
 import pytest
 from langchain_core.messages import AIMessage, AIMessageChunk
 
-from nexus.core.domain.llm import ChatTurn, CompletionRequest, ProviderType
-from nexus.core.security import encrypt_secret
-from nexus.infrastructure.db.models import LLMModel, LLMProvider, LLMUsageLog
-from nexus.services.model_router import (
+from nexus.modules.models.models import LLMModel, LLMProvider, LLMUsageLog
+from nexus.modules.models.schemas import ChatTurn, CompletionRequest, ProviderType
+from nexus.modules.models.service import (
     ModelRouter,
     ProviderExecutionError,
-    _calculate_cost,
+    _calculate_cost_usd,
     _extract_usage,
 )
+from nexus.shared.security.crypto import encrypt_secret
 
 
 def _make_fake_session_with_models(
-    primary: LLMModel,
-    fallback: LLMModel | None = None,
+    primary: tuple[LLMModel, LLMProvider],
+    fallback: tuple[LLMModel, LLMProvider] | None = None,
 ) -> MagicMock:
     """Build a lightweight mock AsyncSession for unit testing ModelRouter."""
     session = MagicMock()
@@ -31,12 +31,11 @@ def _make_fake_session_with_models(
     session.add.side_effect = _add
     session.flush = AsyncMock()
 
-    # First execute() resolves primary; second execute() (if fallback) resolves fallback.
     primary_result = MagicMock()
-    primary_result.scalar_one_or_none.return_value = primary
+    primary_result.first.return_value = primary
 
     fallback_result = MagicMock()
-    fallback_result.scalar_one_or_none.return_value = fallback
+    fallback_result.first.return_value = fallback
 
     session.execute = AsyncMock(side_effect=[primary_result, fallback_result])
     return session
@@ -78,39 +77,45 @@ def _build_provider_and_model(
 
 
 def test_calculate_cost_precision() -> None:
-    cost = _calculate_cost(
-        prompt_tokens=1500,
-        completion_tokens=500,
+    _, model = _build_provider_and_model(
+        name=ProviderType.OPENAI,
+        model_identifier="gpt-4o",
         input_cost_per_1k=Decimal("0.002500"),
         output_cost_per_1k=Decimal("0.010000"),
     )
-    # (1.5 * 0.0025) + (0.5 * 0.01) = 0.00375 + 0.005 = 0.00875 -> 0.008750
+    cost = _calculate_cost_usd(
+        model=model,
+        prompt_tokens=1500,
+        completion_tokens=500,
+    )
     assert cost == Decimal("0.008750")
 
 
 def test_extract_usage_prefers_usage_metadata_then_response_metadata() -> None:
+    turns = [ChatTurn(role="user", content="hi")]
+
     msg_with_meta = AIMessage(
         content="hi",
         usage_metadata={"input_tokens": 120, "output_tokens": 45, "total_tokens": 165},
     )
-    assert _extract_usage(msg_with_meta) == (120, 45)
+    assert _extract_usage(msg_with_meta, turns, "hi") == (120, 45)
 
     msg_with_resp_meta = AIMessage(
         content="hi",
         response_metadata={"token_usage": {"prompt_tokens": 80, "completion_tokens": 20}},
     )
-    assert _extract_usage(msg_with_resp_meta) == (80, 20)
+    assert _extract_usage(msg_with_resp_meta, turns, "hi") == (80, 20)
 
 
 @pytest.mark.asyncio
 async def test_complete_calculates_cost_and_logs_usage() -> None:
-    _, primary_model = _build_provider_and_model(
+    primary_provider, primary_model = _build_provider_and_model(
         name=ProviderType.OPENAI,
         model_identifier="gpt-4o",
         input_cost_per_1k=Decimal("0.005000"),
         output_cost_per_1k=Decimal("0.015000"),
     )
-    session = _make_fake_session_with_models(primary=primary_model)
+    session = _make_fake_session_with_models(primary=(primary_model, primary_provider))
     router = ModelRouter(session)
 
     fake_chat = MagicMock()
@@ -127,7 +132,7 @@ async def test_complete_calculates_cost_and_logs_usage() -> None:
         max_retries=0,
     )
 
-    with patch("nexus.services.model_router.build_chat_model", return_value=fake_chat):
+    with patch("nexus.modules.models.service.build_chat_model", return_value=fake_chat):
         result = await router.complete(user_id=uuid4(), request=request)
 
     assert result.content == "Hello from primary"
@@ -136,7 +141,6 @@ async def test_complete_calculates_cost_and_logs_usage() -> None:
     assert result.usage.prompt_tokens == 1000
     assert result.usage.completion_tokens == 200
     assert result.usage.total_tokens == 1200
-    # (1 * 0.005) + (0.2 * 0.015) = 0.005 + 0.003 = 0.008
     assert result.usage.cost_usd == Decimal("0.008000")
 
     usage_logs = [item for item in session.added if isinstance(item, LLMUsageLog)]
@@ -147,20 +151,23 @@ async def test_complete_calculates_cost_and_logs_usage() -> None:
 
 @pytest.mark.asyncio
 async def test_complete_falls_back_when_primary_fails() -> None:
-    _, fallback_model = _build_provider_and_model(
+    fallback_provider, fallback_model = _build_provider_and_model(
         name=ProviderType.ANTHROPIC,
         model_identifier="claude-sonnet-4-6",
         input_cost_per_1k=Decimal("0.003000"),
         output_cost_per_1k=Decimal("0.015000"),
     )
-    _, primary_model = _build_provider_and_model(
+    primary_provider, primary_model = _build_provider_and_model(
         name=ProviderType.OPENAI,
         model_identifier="gpt-4o",
         input_cost_per_1k=Decimal("0.005000"),
         output_cost_per_1k=Decimal("0.015000"),
         fallback_model=fallback_model,
     )
-    session = _make_fake_session_with_models(primary=primary_model, fallback=fallback_model)
+    session = _make_fake_session_with_models(
+        primary=(primary_model, primary_provider),
+        fallback=(fallback_model, fallback_provider),
+    )
     router = ModelRouter(session)
 
     failing_chat = MagicMock()
@@ -181,7 +188,7 @@ async def test_complete_falls_back_when_primary_fails() -> None:
     )
 
     with patch(
-        "nexus.services.model_router.build_chat_model",
+        "nexus.modules.models.service.build_chat_model",
         side_effect=[failing_chat, healthy_fallback_chat],
     ):
         result = await router.complete(user_id=uuid4(), request=request)
@@ -190,26 +197,28 @@ async def test_complete_falls_back_when_primary_fails() -> None:
     assert result.used_fallback is True
     assert result.provider == ProviderType.ANTHROPIC
     assert result.model_identifier == "claude-sonnet-4-6"
-    # (0.5 * 0.003) + (0.1 * 0.015) = 0.0015 + 0.0015 = 0.003
     assert result.usage.cost_usd == Decimal("0.003000")
 
 
 @pytest.mark.asyncio
 async def test_complete_raises_when_primary_and_fallback_fail() -> None:
-    _, fallback_model = _build_provider_and_model(
+    fallback_provider, fallback_model = _build_provider_and_model(
         name=ProviderType.GEMINI,
         model_identifier="gemini-2.5-pro",
         input_cost_per_1k=Decimal("0.001250"),
         output_cost_per_1k=Decimal("0.005000"),
     )
-    _, primary_model = _build_provider_and_model(
+    primary_provider, primary_model = _build_provider_and_model(
         name=ProviderType.OPENAI,
         model_identifier="gpt-4o",
         input_cost_per_1k=Decimal("0.005000"),
         output_cost_per_1k=Decimal("0.015000"),
         fallback_model=fallback_model,
     )
-    session = _make_fake_session_with_models(primary=primary_model, fallback=fallback_model)
+    session = _make_fake_session_with_models(
+        primary=(primary_model, primary_provider),
+        fallback=(fallback_model, fallback_provider),
+    )
     router = ModelRouter(session)
 
     bad_chat = MagicMock()
@@ -222,7 +231,7 @@ async def test_complete_raises_when_primary_and_fallback_fail() -> None:
     )
 
     with (
-        patch("nexus.services.model_router.build_chat_model", return_value=bad_chat),
+        patch("nexus.modules.models.service.build_chat_model", return_value=bad_chat),
         pytest.raises(ProviderExecutionError),
     ):
         await router.complete(user_id=uuid4(), request=request)
@@ -230,14 +239,14 @@ async def test_complete_raises_when_primary_and_fallback_fail() -> None:
 
 @pytest.mark.asyncio
 async def test_stream_complete_yields_chunks() -> None:
-    _, primary_model = _build_provider_and_model(
+    primary_provider, primary_model = _build_provider_and_model(
         name=ProviderType.OLLAMA,
         model_identifier="llama3.2",
         input_cost_per_1k=Decimal("0"),
         output_cost_per_1k=Decimal("0"),
         api_key=None,
     )
-    session = _make_fake_session_with_models(primary=primary_model)
+    session = _make_fake_session_with_models(primary=(primary_model, primary_provider))
     router = ModelRouter(session)
 
     async def _fake_astream(_messages: list[object]) -> AsyncIterator[AIMessageChunk]:
@@ -252,7 +261,7 @@ async def test_stream_complete_yields_chunks() -> None:
         messages=[ChatTurn(role="user", content="Stream a greeting")],
     )
 
-    with patch("nexus.services.model_router.build_chat_model", return_value=fake_chat):
+    with patch("nexus.modules.models.service.build_chat_model", return_value=fake_chat):
         chunks = [chunk async for chunk in router.stream_complete(user_id=uuid4(), request=request)]
 
     assert "".join(chunks) == "Nexus streaming works"

@@ -68,3 +68,7 @@ explicit_package_bases = true
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+
+[project.scripts]
+nexus-worker = "nexus.cmd.worker:main"
+nexus = "nexus.cmd.cli:main"

@@ -1,12 +1,12 @@
 import pytest
 
-from nexus.core.domain.observability import EvalCaseInput, EvalRunRequest
-from nexus.infrastructure.observability.metrics import MetricsRegistry
-from nexus.infrastructure.observability.rate_limiter import (
+from nexus.modules.observability.metrics import MetricsRegistry
+from nexus.modules.observability.rate_limiter import (
     RateLimitExceededError,
     SlidingWindowRateLimiter,
 )
-from nexus.services.eval_service import EvalService
+from nexus.modules.observability.schemas import EvalCaseInput, EvalRunRequest
+from nexus.modules.observability.service import EvalService
 
 
 def test_sliding_window_rate_limiter_enforces_limit() -> None:

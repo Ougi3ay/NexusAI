@@ -3,7 +3,8 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from nexus.infrastructure.db.models import Conversation, Message, User
+from nexus.modules.auth.models import User
+from nexus.modules.chat.models import Conversation, Message
 
 
 @pytest.mark.asyncio

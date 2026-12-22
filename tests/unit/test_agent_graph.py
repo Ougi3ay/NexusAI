@@ -7,8 +7,13 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
 
-from nexus.core.domain.llm import CompletionRequest, CompletionResult, ProviderType, UsageSummary
-from nexus.infrastructure.agents.graph import AgentState, build_agent_graph
+from nexus.modules.agent.graph import AgentState, build_agent_graph
+from nexus.modules.models.schemas import (
+    CompletionRequest,
+    CompletionResult,
+    ProviderType,
+    UsageSummary,
+)
 
 
 def _fake_result(content: str, tokens: int = 120) -> CompletionResult:

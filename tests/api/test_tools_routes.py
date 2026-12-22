@@ -3,7 +3,7 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from nexus.infrastructure.db.models import AuditLog
+from nexus.modules.observability.models import AuditLog
 
 
 async def _register_and_login(api_client: AsyncClient, email: str) -> dict[str, str]:
