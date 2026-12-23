@@ -23,7 +23,7 @@ class SendMessageRequest(BaseModel):
     tool_names: list[str] | None = None
     auto_bind_tools: bool = True
     temperature: float = Field(default=0.3, ge=0.0, le=2.0)
-    max_tokens: int = Field(default=2048, ge=1, le=128_000)
+    max_tokens: int = Field(default=8192, ge=1, le=128_000)
     use_agent: bool = True
 
 

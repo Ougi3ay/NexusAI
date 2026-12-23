@@ -31,6 +31,10 @@ class AgentRunNotFoundError(LookupError):
     """Raised when an AgentRun thread does not exist for the user."""
 
 
+def _elapsed_ms(started: float) -> float:
+    return round((time.perf_counter() - started) * 1000.0, 1)
+
+
 @asynccontextmanager
 async def bind_rag_context(
     rag_service: RagService,
@@ -101,7 +105,12 @@ class AgentService:
                 val = getattr(interrupts[0], "value", None)
                 if isinstance(val, dict):
                     return val
-                return {"tool_call_id": "", "tool_name": "unknown", "arguments": {}, "reason": str(val)}
+                return {
+                    "tool_call_id": "",
+                    "tool_name": "unknown",
+                    "arguments": {},
+                    "reason": str(val),
+                }
         return None
 
     async def run(self, *, user_id: uuid.UUID, req: AgentRunRequest) -> AgentRunResponse:
@@ -138,10 +147,15 @@ class AgentService:
         }
 
         try:
+            graph_started = time.perf_counter()
             async with bind_rag_context(self.rag_service, user_id=user_id, run_id=trace_run.id):
                 final_state = await self.graph.ainvoke(initial_state, config=config)
+            graph_invoke_ms = _elapsed_ms(graph_started)
 
+            interrupt_started = time.perf_counter()
             interrupt_data = await self._collect_interrupt(config)
+            interrupt_collect_ms = _elapsed_ms(interrupt_started)
+
             if interrupt_data is not None:
                 await self.repo.update_run_state(
                     run,
@@ -149,7 +163,14 @@ class AgentService:
                     interrupt_payload=interrupt_data,
                     final_output=final_state.get("last_output", ""),
                 )
-                log_event("agent.run.interrupted", run_id=str(run.id), thread_id=thread_id)
+                log_event(
+                    "agent.run.interrupted",
+                    run_id=str(run.id),
+                    thread_id=thread_id,
+                    graph_invoke_ms=graph_invoke_ms,
+                    interrupt_collect_ms=interrupt_collect_ms,
+                    total_ms=_elapsed_ms(started),
+                )
                 return self._to_response(run)
 
             output = str(final_state.get("last_output", ""))
@@ -163,6 +184,14 @@ class AgentService:
                 trace_run.id,
                 status="ok",
                 started_monotonic=started,
+            )
+            log_event(
+                "agent.run.completed",
+                run_id=str(run.id),
+                thread_id=thread_id,
+                graph_invoke_ms=graph_invoke_ms,
+                interrupt_collect_ms=interrupt_collect_ms,
+                total_ms=_elapsed_ms(started),
             )
             return self._to_response(run)
         except Exception as exc:
@@ -178,6 +207,13 @@ class AgentService:
                 started_monotonic=started,
                 error_message=str(exc),
             )
+            log_event(
+                "agent.run.failed",
+                run_id=str(run.id),
+                thread_id=thread_id,
+                total_ms=_elapsed_ms(started),
+                error=str(exc),
+            )
             raise
 
     async def resume(self, *, user_id: uuid.UUID, req: AgentResumeRequest) -> AgentRunResponse:
@@ -190,20 +226,33 @@ class AgentService:
         cmd = make_resume_command(approved=req.approved, note=req.note)
 
         try:
+            graph_started = time.perf_counter()
             async with bind_rag_context(
                 self.rag_service,
                 user_id=user_id,
                 run_id=run.trace_run_id,
             ):
                 final_state = await self.graph.ainvoke(cmd, config=config)
+            graph_invoke_ms = _elapsed_ms(graph_started)
 
+            interrupt_started = time.perf_counter()
             interrupt_data = await self._collect_interrupt(config)
+            interrupt_collect_ms = _elapsed_ms(interrupt_started)
+
             if interrupt_data is not None:
                 await self.repo.update_run_state(
                     run,
                     status="interrupted",
                     interrupt_payload=interrupt_data,
                     final_output=final_state.get("last_output", ""),
+                )
+                log_event(
+                    "agent.resume.interrupted",
+                    run_id=str(run.id),
+                    thread_id=req.thread_id,
+                    graph_invoke_ms=graph_invoke_ms,
+                    interrupt_collect_ms=interrupt_collect_ms,
+                    total_ms=_elapsed_ms(started),
                 )
                 return self._to_response(run)
 
@@ -220,6 +269,14 @@ class AgentService:
                     status="ok",
                     started_monotonic=started,
                 )
+            log_event(
+                "agent.resume.completed",
+                run_id=str(run.id),
+                thread_id=req.thread_id,
+                graph_invoke_ms=graph_invoke_ms,
+                interrupt_collect_ms=interrupt_collect_ms,
+                total_ms=_elapsed_ms(started),
+            )
             return self._to_response(run)
         except Exception as exc:
             await self.repo.update_run_state(
@@ -235,4 +292,11 @@ class AgentService:
                     started_monotonic=started,
                     error_message=str(exc),
                 )
+            log_event(
+                "agent.resume.failed",
+                run_id=str(run.id),
+                thread_id=req.thread_id,
+                total_ms=_elapsed_ms(started),
+                error=str(exc),
+            )
             raise
