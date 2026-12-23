@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-label="Nexus AI logo">
+  <rect width="64" height="64" rx="16" fill="#FFFFFF" />
+  <path d="M19 45V19L45 45V19" stroke="#0F172A" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" />
+  <circle cx="19" cy="19" r="3" fill="#0F172A" />
+  <circle cx="45" cy="45" r="3" fill="#0F172A" />
+</svg>

@@ -122,6 +122,7 @@ class ChatService:
         if conv.title == "New Chat":
             conv.title = req.content.strip()[:60] or "New Chat"
 
+        combined_messages = [m for m in conv.messages if m.id != user_msg.id] + [user_msg]
         history_turns = [
             ChatTurn(
                 role=m.role,  # type: ignore[arg-type]
@@ -129,7 +130,7 @@ class ChatService:
                 tool_calls=[ToolCall.model_validate(tc) for tc in (m.tool_calls_json or [])],
                 tool_call_id=m.tool_call_id,
             )
-            for m in [*conv.messages, user_msg]
+            for m in combined_messages
             if m.role in ("system", "user", "assistant", "tool") and (m.content or m.tool_calls_json)
         ]
 
@@ -247,13 +248,24 @@ class ChatService:
             yield _format_sse("error", {"code": "not_found", "message": "Conversation not found"})
             return
 
-        await self.repo.append_message(
+        content = req.content.strip()
+        if not content:
+            yield _format_sse(
+                "error",
+                {"code": "invalid_request", "message": "Message content cannot be empty"},
+            )
+            return
+
+        user_msg = await self.repo.append_message(
             conversation_id=conv.id,
             role="user",
-            content=req.content,
+            content=content,
         )
+        if conv.title == "New Chat":
+            conv.title = content[:60] or "New Chat"
         await self.repo.set_status(conv, "streaming")
 
+        combined_messages = [m for m in conv.messages if m.id != user_msg.id] + [user_msg]
         history_turns = [
             ChatTurn(
                 role=m.role,  # type: ignore[arg-type]
@@ -261,9 +273,11 @@ class ChatService:
                 tool_calls=[ToolCall.model_validate(tc) for tc in (m.tool_calls_json or [])],
                 tool_call_id=m.tool_call_id,
             )
-            for m in conv.messages
+            for m in combined_messages
             if m.role in ("system", "user", "assistant", "tool") and (m.content or m.tool_calls_json)
         ]
+        if not history_turns:
+            history_turns = [ChatTurn(role="user", content=content)]
 
         chunks: list[str] = []
         try:
