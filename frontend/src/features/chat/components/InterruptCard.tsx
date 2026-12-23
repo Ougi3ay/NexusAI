@@ -1,3 +1,4 @@
+import { Button } from "@/components/ui";
 import type { InterruptPayload } from "../api/types";
 
 interface InterruptCardProps {
@@ -19,22 +20,22 @@ export function InterruptCard({ interrupt, loading, onDecision }: InterruptCardP
         {JSON.stringify(interrupt.arguments, null, 2)}
       </pre>
       <div className="mt-3 flex gap-2">
-        <button
-          type="button"
+        <Button
+          size="sm"
+          variant="success"
           disabled={loading}
           onClick={() => onDecision(true)}
-          className="rounded-xl bg-emerald-600 px-3.5 py-1.5 text-sm font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
         >
           Approve &amp; Resume
-        </button>
-        <button
-          type="button"
+        </Button>
+        <Button
+          size="sm"
+          variant="danger"
           disabled={loading}
           onClick={() => onDecision(false)}
-          className="rounded-xl bg-red-600 px-3.5 py-1.5 text-sm font-medium text-white hover:bg-red-700 disabled:opacity-50"
         >
           Reject
-        </button>
+        </Button>
       </div>
     </div>
   );

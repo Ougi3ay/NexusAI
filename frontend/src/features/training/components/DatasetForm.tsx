@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from "react";
+import { Button, Card, Field, Input } from "@/components/ui";
 import type { CreateDatasetRequest, DatasetResponse, DatasetSample } from "../api/types";
 
 const SAMPLE_DATASET_JSON = JSON.stringify(
@@ -15,6 +16,9 @@ const SAMPLE_DATASET_JSON = JSON.stringify(
   null,
   2,
 );
+
+const JSON_TEXTAREA_CLASS =
+  "w-full rounded-xl border border-slate-800 bg-[#272822] p-3.5 font-mono text-xs leading-relaxed text-slate-100 outline-none transition focus:border-indigo-500 disabled:opacity-60";
 
 interface DatasetFormProps {
   dataset: DatasetResponse | null;
@@ -60,45 +64,59 @@ export function DatasetForm({
   };
 
   return (
-    <section className="flex flex-col gap-3 rounded-lg border bg-white p-5">
-      <h2 className="text-lg font-semibold">1. Register &amp; Validate Training Dataset</h2>
+    <Card className="flex flex-col gap-3.5">
+      <div className="flex items-center gap-2">
+        <span className="flex h-5 w-5 items-center justify-center rounded-full bg-slate-900 text-[11px] font-semibold text-white dark:bg-slate-100 dark:text-slate-900">
+          1
+        </span>
+        <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+          Register &amp; Validate Training Dataset
+        </h2>
+      </div>
+
       <form onSubmit={handleSubmit} className="flex flex-col gap-3">
-        <input
-          type="text"
-          value={datasetName}
-          onChange={(e) => setDatasetName(e.target.value)}
-          placeholder="Dataset name"
-          className="rounded border px-3 py-2 text-sm"
-          required
-        />
-        <input
-          type="text"
-          value={storageUri}
-          onChange={(e) => setStorageUri(e.target.value)}
-          placeholder="Optional S3 / MinIO URI"
-          className="rounded border px-3 py-2 text-sm"
-        />
-        <textarea
-          rows={6}
-          value={samplesJson}
-          onChange={(e) => setSamplesJson(e.target.value)}
-          className="rounded border bg-slate-950 p-3 font-mono text-xs text-slate-100"
-        />
-        <button
-          type="submit"
-          disabled={registering}
-          className="self-start rounded bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50"
-        >
+        <Field htmlFor="dataset-name" label="Dataset name">
+          <Input
+            id="dataset-name"
+            type="text"
+            value={datasetName}
+            onChange={(e) => setDatasetName(e.target.value)}
+            placeholder="Dataset name"
+            required
+          />
+        </Field>
+
+        <Field htmlFor="dataset-storage-uri" label="Storage URI" hint="Optional">
+          <Input
+            id="dataset-storage-uri"
+            type="text"
+            value={storageUri}
+            onChange={(e) => setStorageUri(e.target.value)}
+            placeholder="Optional S3 / MinIO URI"
+          />
+        </Field>
+
+        <Field htmlFor="dataset-samples-json" label="Samples (JSONL array)">
+          <textarea
+            id="dataset-samples-json"
+            rows={6}
+            value={samplesJson}
+            onChange={(e) => setSamplesJson(e.target.value)}
+            className={JSON_TEXTAREA_CLASS}
+          />
+        </Field>
+
+        <Button type="submit" variant="primary" loading={registering} className="mt-1 self-start">
           {registering ? "Validating..." : "Validate & Register Dataset"}
-        </button>
+        </Button>
       </form>
 
       {dataset && (
-        <div className="rounded border border-emerald-300 bg-emerald-50 p-3 text-xs text-emerald-900">
+        <div className="rounded-xl border border-emerald-300 bg-emerald-50 p-3 text-xs text-emerald-900 dark:border-emerald-900/70 dark:bg-emerald-950/50 dark:text-emerald-200">
           Validated <strong>{dataset.name}</strong> ({dataset.row_count} rows) — ID:{" "}
-          <code>{dataset.id}</code>
+          <code className="font-mono">{dataset.id}</code>
         </div>
       )}
-    </section>
+    </Card>
   );
 }

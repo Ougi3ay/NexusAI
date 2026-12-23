@@ -5,11 +5,19 @@ export interface ChatTurn {
   content: string;
 }
 
+export interface StreamTiming {
+  first_event_ms?: number | null;
+  first_delta_ms?: number | null;
+  total_ms?: number | null;
+  event_count?: number;
+}
+
 export interface ChatMessage {
   id: string;
   role: ChatRole;
   content: string;
   isStreaming?: boolean;
+  timing?: StreamTiming | null;
 }
 
 export interface InterruptPayload {
@@ -60,8 +68,9 @@ export interface StreamConversationRequest {
 }
 
 export interface StreamCallbacks {
-  onThreadId?: (threadId: string) => void;
-  onChunk: (delta: string) => void;
-  onInterrupt?: (interrupt: InterruptPayload) => void;
   signal?: AbortSignal;
+  onChunk: (text: string) => void;
+  onThreadId?: (threadId: string) => void;
+  onInterrupt?: (interrupt: InterruptPayload) => void;
+  onTiming?: (timing: StreamTiming) => void;
 }

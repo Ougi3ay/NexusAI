@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import nexusLogo from "@/assets/nexus-logo.svg";
+import { Badge, Button, Card, Input, useToast } from "@/components/ui";
 import type { UserResponse } from "@/features/auth";
 import { ChatHitlWorkspace, type SavedThreadSummary } from "@/features/chat";
 import { ModelsAndKeysWorkspace } from "@/features/models";
@@ -11,10 +12,13 @@ import { SETTINGS_NAV_ITEMS, type SettingsSection } from "./routes";
 
 const THREAD_HISTORY_KEY = "nexus_chat_threads_v1";
 const SSE_PREF_KEY = "nexus_chat_sse_enabled_v1";
+const MESSAGE_TIMINGS_KEY = "nexusai.message_timings.v1";
+const LATEST_TIMING_PREFIX = "nexusai.latest_timing.";
 
 function loadSavedThreads(): SavedThreadSummary[] {
+  if (typeof window === "undefined") return [];
   try {
-    const raw = localStorage.getItem(THREAD_HISTORY_KEY);
+    const raw = window.localStorage.getItem(THREAD_HISTORY_KEY);
     return raw ? (JSON.parse(raw) as SavedThreadSummary[]) : [];
   } catch {
     return [];
@@ -22,11 +26,45 @@ function loadSavedThreads(): SavedThreadSummary[] {
 }
 
 function loadSsePreference(): boolean {
+  if (typeof window === "undefined") return true;
   try {
-    const raw = localStorage.getItem(SSE_PREF_KEY);
+    const raw = window.localStorage.getItem(SSE_PREF_KEY);
     return raw === null ? true : raw === "true";
   } catch {
     return true;
+  }
+}
+
+function cleanupThreadStorage(threadId: string): void {
+  if (typeof window === "undefined") return;
+  const msgKey = `nexus_thread_msgs_${threadId}`;
+  try {
+    const rawMsgs = window.localStorage.getItem(msgKey);
+    if (rawMsgs) {
+      const parsedMsgs = JSON.parse(rawMsgs) as Array<{ id?: string }>;
+      const idsToDrop = new Set(
+        parsedMsgs.map((m) => m.id).filter((id): id is string => Boolean(id)),
+      );
+      if (idsToDrop.size > 0) {
+        const rawTimings = window.localStorage.getItem(MESSAGE_TIMINGS_KEY);
+        if (rawTimings) {
+          const timings = JSON.parse(rawTimings) as Record<string, unknown>;
+          for (const id of idsToDrop) {
+            delete timings[id];
+          }
+          window.localStorage.setItem(MESSAGE_TIMINGS_KEY, JSON.stringify(timings));
+        }
+      }
+    }
+    window.localStorage.removeItem(msgKey);
+  } catch {
+    // Ignore storage errors
+  }
+
+  try {
+    window.sessionStorage.removeItem(`${LATEST_TIMING_PREFIX}${threadId}`);
+  } catch {
+    // Ignore storage errors
   }
 }
 
@@ -39,6 +77,7 @@ export function AppShell({ user, onSignOut }: AppShellProps) {
   const [view, setView] = useState<"chat" | "settings">("chat");
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("account");
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [threadFilter, setThreadFilter] = useState("");
   const [threads, setThreads] = useState<SavedThreadSummary[]>(loadSavedThreads);
   const [activeThreadId, setActiveThreadId] = useState<string | undefined>(undefined);
   const [newChatCounter, setNewChatCounter] = useState(0);
@@ -47,29 +86,49 @@ export function AppShell({ user, onSignOut }: AppShellProps) {
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const profileMenuRef = useRef<HTMLDivElement>(null);
 
-  const handleToggleSse = useCallback((next: boolean) => {
-    setSseEnabled(next);
-    try {
-      localStorage.setItem(SSE_PREF_KEY, String(next));
-    } catch {
-      // Ignore storage quota errors
-    }
-  }, []);
+  const { toast } = useToast();
 
-  const handleSelectTheme = useCallback((next: ThemeMode) => {
-    setTheme(next);
-    try {
-      localStorage.setItem("nexus_theme_v1", next);
-    } catch {
-      // Ignore storage quota errors
-    }
-    applyThemeToDom(next);
-  }, []);
+  const handleToggleSse = useCallback(
+    (next: boolean) => {
+      setSseEnabled(next);
+      try {
+        window.localStorage.setItem(SSE_PREF_KEY, String(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+      toast({
+        tone: "neutral",
+        title: next ? "SSE streaming enabled" : "Switched to sync mode",
+      });
+    },
+    [toast],
+  );
+
+  const handleSelectTheme = useCallback(
+    (next: ThemeMode) => {
+      setTheme(next);
+      try {
+        window.localStorage.setItem("nexus_theme_v1", next);
+      } catch {
+        // Ignore storage quota errors
+      }
+      applyThemeToDom(next);
+      toast({
+        tone: "neutral",
+        title: `Theme set to ${next}`,
+      });
+    },
+    [toast],
+  );
 
   const handleUpsertThread = useCallback((summary: SavedThreadSummary) => {
     setThreads((prev) => {
       const next = [summary, ...prev.filter((t) => t.id !== summary.id)].slice(0, 30);
-      localStorage.setItem(THREAD_HISTORY_KEY, JSON.stringify(next));
+      try {
+        window.localStorage.setItem(THREAD_HISTORY_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage quota errors
+      }
       return next;
     });
     setActiveThreadId(summary.id);
@@ -77,12 +136,16 @@ export function AppShell({ user, onSignOut }: AppShellProps) {
 
   const handleDeleteThread = useCallback(
     (id: string) => {
+      cleanupThreadStorage(id);
       setThreads((prev) => {
         const next = prev.filter((t) => t.id !== id);
-        localStorage.setItem(THREAD_HISTORY_KEY, JSON.stringify(next));
+        try {
+          window.localStorage.setItem(THREAD_HISTORY_KEY, JSON.stringify(next));
+        } catch {
+          // Ignore storage quota errors
+        }
         return next;
       });
-      localStorage.removeItem(`nexus_thread_msgs_${id}`);
       if (activeThreadId === id) {
         setActiveThreadId(undefined);
         setNewChatCounter((c) => c + 1);
@@ -125,64 +188,80 @@ export function AppShell({ user, onSignOut }: AppShellProps) {
     return () => document.removeEventListener("mousedown", handleClickOutside);
   }, [profileMenuOpen]);
 
+  const filteredThreads = useMemo(() => {
+    const q = threadFilter.trim().toLowerCase();
+    if (!q) return threads;
+    return threads.filter((t) => t?.title?.toLowerCase().includes(q));
+  }, [threadFilter, threads]);
+
   const activeSettingsNav = SETTINGS_NAV_ITEMS.find((item) => item.id === settingsSection);
   const userInitial = user?.email?.[0]?.toUpperCase() ?? "N";
 
   return (
     <div className="flex h-screen overflow-hidden bg-white text-slate-900 dark:bg-slate-950 dark:text-slate-100">
       {sidebarOpen && (
-        <aside className="flex w-64 shrink-0 flex-col border-r border-slate-200 bg-slate-50/90 dark:border-slate-800 dark:bg-slate-900/90">
+        <aside className="flex w-64 shrink-0 flex-col bg-slate-50/80 dark:bg-slate-900/60">
           <div className="flex items-center justify-between px-3 pt-3 pb-1">
-            <div className="flex items-center gap-2.5">
-              <img
-                src={nexusLogo}
-                alt="Nexus AI"
-                className="h-7 w-7 shrink-0 rounded-lg"
-              />
-              <span className="text-sm font-semibold tracking-tight text-slate-900 dark:text-slate-100">
-                Nexus AI
-              </span>
-            </div>
-            <button
-              type="button"
-              onClick={() => setSidebarOpen(false)}
-              title="Collapse sidebar"
-              className="rounded-lg p-1.5 text-slate-500 transition hover:bg-slate-200/70 dark:text-slate-400 dark:hover:bg-slate-800"
-            >
-              ☰
-            </button>
-          </div>
-
-          <div className="p-3">
             <button
               type="button"
               onClick={handleStartNewChat}
-              className="flex w-full items-center justify-between rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-medium text-slate-800 shadow-2xs transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:hover:bg-slate-800"
+              className="flex items-center gap-2 rounded-lg px-1.5 py-1 text-left transition hover:bg-slate-200/60 dark:hover:bg-slate-800/70"
             >
-              <span>+ New chat</span>
-              <span className="text-xs text-slate-400 dark:text-slate-500">⌘K</span>
+              <img src={nexusLogo} alt="Nexus AI" className="h-6 w-6 shrink-0 rounded-md" />
+              <span className="text-sm font-semibold tracking-tight">Nexus AI</span>
             </button>
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => setSidebarOpen(false)}
+              title="Collapse sidebar"
+              aria-label="Collapse sidebar"
+            >
+              ☰
+            </Button>
           </div>
 
-          <div className="flex-1 overflow-y-auto px-3 pt-1">
-            <div className="px-2 pb-1 text-[11px] font-semibold tracking-wider text-slate-400 uppercase dark:text-slate-500">
-              Recent Threads
+          <div className="space-y-2 px-3 py-2">
+            <button
+              type="button"
+              onClick={handleStartNewChat}
+              className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-sm font-medium text-slate-800 transition hover:bg-slate-200/70 dark:text-slate-100 dark:hover:bg-slate-800/80"
+            >
+              <span>New chat</span>
+              <span className="text-[11px] text-slate-400 dark:text-slate-500">⌘K</span>
+            </button>
+
+            {threads.length > 3 && (
+              <Input
+                type="search"
+                value={threadFilter}
+                onChange={(e) => setThreadFilter(e.target.value)}
+                placeholder="Search threads"
+                aria-label="Search threads"
+                className="rounded-xl bg-slate-200/50 px-3 py-1.5 text-xs dark:bg-slate-800/70"
+              />
+            )}
+          </div>
+
+          <div className="flex-1 overflow-y-auto px-2.5 pt-2">
+            <div className="px-2.5 pb-1.5 text-[11px] font-medium text-slate-400 dark:text-slate-500">
+              Chats
             </div>
-            {threads.length === 0 ? (
-              <p className="px-2 py-2 text-xs text-slate-400 dark:text-slate-500">
-                No conversations yet.
+            {filteredThreads.length === 0 ? (
+              <p className="px-2.5 py-2 text-xs text-slate-400 dark:text-slate-500">
+                {threads.length === 0 ? "No conversations yet" : "No matches"}
               </p>
             ) : (
               <div className="flex flex-col gap-0.5">
-                {threads.map((t) => {
+                {filteredThreads.map((t) => {
                   const isActive = view === "chat" && activeThreadId === t.id;
                   return (
                     <div
                       key={t.id}
-                      className={`group flex items-center gap-1 rounded-lg px-2.5 py-1.5 transition ${
+                      className={`group flex items-center gap-1 rounded-xl px-2.5 py-2 transition ${
                         isActive
-                          ? "bg-slate-200/80 text-slate-900 dark:bg-slate-800 dark:text-slate-100"
-                          : "text-slate-600 hover:bg-slate-200/50 dark:text-slate-400 dark:hover:bg-slate-800/70"
+                          ? "bg-slate-200/80 text-slate-900 dark:bg-slate-800/90 dark:text-slate-100"
+                          : "text-slate-600 hover:bg-slate-200/45 dark:text-slate-400 dark:hover:bg-slate-800/50"
                       }`}
                     >
                       <button
@@ -191,7 +270,7 @@ export function AppShell({ user, onSignOut }: AppShellProps) {
                           setView("chat");
                           setActiveThreadId(t.id);
                         }}
-                        className={`min-w-0 flex-1 truncate text-left text-xs ${
+                        className={`min-w-0 flex-1 truncate text-left text-[13px] ${
                           isActive ? "font-medium" : ""
                         }`}
                         title={t.title}
@@ -202,7 +281,8 @@ export function AppShell({ user, onSignOut }: AppShellProps) {
                         type="button"
                         onClick={() => handleDeleteThread(t.id)}
                         title="Delete thread"
-                        className="rounded px-1 text-[11px] text-slate-400 opacity-0 transition hover:bg-slate-300/60 hover:text-red-600 group-hover:opacity-100 dark:hover:bg-slate-700 dark:hover:text-red-400"
+                        aria-label="Delete thread"
+                        className="rounded-md px-1.5 py-0.5 text-xs text-slate-400 opacity-0 transition hover:bg-slate-300/60 hover:text-rose-600 group-hover:opacity-100 dark:hover:bg-slate-700 dark:hover:text-rose-400"
                       >
                         ×
                       </button>
@@ -213,64 +293,31 @@ export function AppShell({ user, onSignOut }: AppShellProps) {
             )}
           </div>
 
-          <div
-            ref={profileMenuRef}
-            className="relative border-t border-slate-200 p-2 dark:border-slate-800"
-          >
+          <div ref={profileMenuRef} className="relative p-2.5">
             {profileMenuOpen && (
               <div
                 role="menu"
-                className="absolute right-2 bottom-full left-2 mb-2 rounded-xl border border-slate-200 bg-white p-1.5 shadow-lg dark:border-slate-700 dark:bg-slate-900"
+                className="absolute right-2.5 bottom-full left-2.5 mb-2 rounded-2xl border border-slate-200/90 bg-white p-1.5 shadow-lg dark:border-slate-800 dark:bg-slate-900"
               >
                 <button
                   type="button"
                   role="menuitem"
                   onClick={() => openSettings("account")}
-                  className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs font-medium text-slate-700 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-200 dark:hover:bg-slate-800 dark:hover:text-white"
+                  className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-medium text-slate-700 transition hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
                 >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    className="h-4 w-4 text-slate-500 dark:text-slate-400"
-                    aria-hidden="true"
-                  >
-                    <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" />
-                    <circle cx="12" cy="12" r="3" />
-                  </svg>
                   Settings
                 </button>
-
                 <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
-
                 <button
                   type="button"
                   role="menuitem"
                   onClick={() => {
                     setProfileMenuOpen(false);
+                    toast({ tone: "neutral", title: "Signed out" });
                     void onSignOut();
                   }}
-                  className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs font-medium text-red-600 transition hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/50"
+                  className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-medium text-rose-600 transition hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-950/50"
                 >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    className="h-4 w-4"
-                    aria-hidden="true"
-                  >
-                    <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
-                    <polyline points="16 17 21 12 16 7" />
-                    <line x1="21" x2="9" y1="12" y2="12" />
-                  </svg>
                   Sign Out
                 </button>
               </div>
@@ -281,36 +328,17 @@ export function AppShell({ user, onSignOut }: AppShellProps) {
               onClick={() => setProfileMenuOpen((prev) => !prev)}
               aria-expanded={profileMenuOpen}
               aria-haspopup="menu"
-              className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition hover:bg-slate-200/60 dark:hover:bg-slate-800"
+              className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition hover:bg-slate-200/60 dark:hover:bg-slate-800/80"
             >
               <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-slate-900 text-xs font-semibold text-white dark:bg-slate-100 dark:text-slate-900">
                 {userInitial}
               </div>
               <div className="min-w-0 flex-1">
-                <div className="truncate text-xs font-semibold text-slate-800 dark:text-slate-100">
+                <div className="truncate text-xs font-medium text-slate-800 dark:text-slate-100">
                   {user?.email ?? "Nexus AI"}
                 </div>
-                {user?.role && (
-                  <div className="text-[10px] tracking-wide text-slate-400 uppercase dark:text-slate-500">
-                    {user.role}
-                  </div>
-                )}
               </div>
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                className={`h-4 w-4 shrink-0 text-slate-400 transition ${
-                  profileMenuOpen ? "rotate-180" : ""
-                }`}
-                aria-hidden="true"
-              >
-                <path d="m18 15-6-6-6 6" />
-              </svg>
+              <span className="text-xs text-slate-400">{profileMenuOpen ? "▾" : "▴"}</span>
             </button>
           </div>
         </aside>
@@ -322,7 +350,7 @@ export function AppShell({ user, onSignOut }: AppShellProps) {
             key={newChatCounter}
             sidebarOpen={sidebarOpen}
             onOpenSidebar={() => setSidebarOpen(true)}
-            initialThreadId={activeThreadId}
+            conversationId={activeThreadId}
             onThreadSaved={handleUpsertThread}
             sseEnabled={sseEnabled}
           />
@@ -331,14 +359,15 @@ export function AppShell({ user, onSignOut }: AppShellProps) {
             <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 dark:border-slate-800 dark:bg-slate-900">
               <div className="flex items-center gap-3">
                 {!sidebarOpen && (
-                  <button
-                    type="button"
+                  <Button
+                    size="sm"
+                    variant="ghost"
                     onClick={() => setSidebarOpen(true)}
                     title="Open sidebar"
-                    className="rounded-lg p-2 text-slate-500 transition hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+                    aria-label="Open sidebar"
                   >
                     ☰
-                  </button>
+                  </Button>
                 )}
                 <div>
                   <h1 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
@@ -351,13 +380,9 @@ export function AppShell({ user, onSignOut }: AppShellProps) {
                   )}
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => setView("chat")}
-                className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
-              >
+              <Button size="sm" variant="secondary" onClick={() => setView("chat")}>
                 ← Back to chat
-              </button>
+              </Button>
             </header>
 
             <div className="flex min-h-0 flex-1 overflow-hidden">
@@ -392,7 +417,7 @@ export function AppShell({ user, onSignOut }: AppShellProps) {
               <div className="flex-1 overflow-y-auto">
                 {settingsSection === "account" && (
                   <div className="mx-auto max-w-2xl space-y-6 p-6">
-                    <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs dark:border-slate-800 dark:bg-slate-900">
+                    <Card>
                       <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                         Account
                       </h2>
@@ -405,14 +430,16 @@ export function AppShell({ user, onSignOut }: AppShellProps) {
                         </div>
                         <div className="flex items-center justify-between">
                           <dt className="text-slate-500 dark:text-slate-400">Role</dt>
-                          <dd className="font-medium text-slate-900 uppercase dark:text-slate-100">
-                            {user?.role ?? "—"}
+                          <dd>
+                            <Badge tone="neutral" className="uppercase">
+                              {user?.role ?? "—"}
+                            </Badge>
                           </dd>
                         </div>
                       </dl>
-                    </section>
+                    </Card>
 
-                    <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs dark:border-slate-800 dark:bg-slate-900">
+                    <Card>
                       <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                         Chat Preferences
                       </h2>
@@ -445,9 +472,9 @@ export function AppShell({ user, onSignOut }: AppShellProps) {
                           />
                         </button>
                       </div>
-                    </section>
+                    </Card>
 
-                    <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs dark:border-slate-800 dark:bg-slate-900">
+                    <Card>
                       <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                         Appearance
                       </h2>
@@ -477,7 +504,7 @@ export function AppShell({ user, onSignOut }: AppShellProps) {
                           ))}
                         </div>
                       </div>
-                    </section>
+                    </Card>
                   </div>
                 )}
                 {settingsSection === "models" && <ModelsAndKeysWorkspace />}

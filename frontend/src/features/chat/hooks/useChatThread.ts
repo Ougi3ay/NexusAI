@@ -1,262 +1,289 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ApiError } from "@/libs/api/client";
+import { apiRequest } from "@/libs/api/client";
 import {
   createConversation,
-  resumeConversation,
   sendConversationMessage,
   streamConversationTurn,
 } from "../api/client";
-import type { ChatMessage, InterruptPayload } from "../api/types";
+import type { StreamTiming } from "../api/types";
+import {
+  loadTimingMap,
+  saveMessageTiming,
+  type TimingMap,
+} from "../timingStorage";
+
+export interface ThreadMessage {
+  id: string;
+  role: "system" | "user" | "assistant" | "tool";
+  content: string;
+  timing?: StreamTiming | null;
+}
 
 export interface SavedThreadSummary {
   id: string;
-  title: string;
-  updatedAt: string;
+  title?: string;
+  thread_id?: string | null;
+  model_id?: string | null;
 }
 
-interface UseChatThreadOptions {
-  initialThreadId?: string;
-  modelId: string;
-  streamEnabled: boolean;
-  onThreadSaved?: (summary: SavedThreadSummary) => void;
+interface ConversationDetailPayload {
+  id: string;
+  title?: string;
+  thread_id?: string | null;
+  model_id?: string | null;
+  messages: Array<{
+    id: string;
+    role: "system" | "user" | "assistant" | "tool";
+    content: string;
+  }>;
 }
 
-function threadMessagesKey(threadId: string) {
-  return `nexus_thread_msgs_${threadId}`;
-}
+const LATEST_TIMING_PREFIX = "nexusai.latest_timing.";
 
-function loadThreadMessages(id?: string): ChatMessage[] {
-  if (!id) return [];
+function readLatestTiming(conversationId: string): StreamTiming | null {
   try {
-    const raw = localStorage.getItem(threadMessagesKey(id));
-    return raw ? (JSON.parse(raw) as ChatMessage[]) : [];
+    const raw = window.sessionStorage.getItem(`${LATEST_TIMING_PREFIX}${conversationId}`);
+    if (!raw) return null;
+    return JSON.parse(raw) as StreamTiming;
   } catch {
-    return [];
+    return null;
   }
 }
 
-export function useChatThread({
-  initialThreadId,
-  modelId,
-  streamEnabled,
-  onThreadSaved,
-}: UseChatThreadOptions) {
-  const [threadId, setThreadId] = useState<string | undefined>(initialThreadId);
-  const [messages, setMessages] = useState<ChatMessage[]>(() =>
-    loadThreadMessages(initialThreadId),
-  );
-  const [input, setInput] = useState("");
-  const [interrupt, setInterrupt] = useState<InterruptPayload | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [lastFailedPrompt, setLastFailedPrompt] = useState<string | null>(null);
+function writeLatestTiming(conversationId: string, timing: StreamTiming): void {
+  try {
+    window.sessionStorage.setItem(
+      `${LATEST_TIMING_PREFIX}${conversationId}`,
+      JSON.stringify(timing),
+    );
+  } catch {
+    // Ignore storage errors.
+  }
+}
 
-  const activeConversationRef = useRef<string | undefined>(initialThreadId);
+function clearLatestTiming(conversationId: string): void {
+  try {
+    window.sessionStorage.removeItem(`${LATEST_TIMING_PREFIX}${conversationId}`);
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+export function useChatThread(initialConversationId?: string | null) {
+  const [conversationId, setConversationId] = useState<string | null>(
+    initialConversationId ?? null,
+  );
+  const [threadId, setThreadId] = useState<string | null>(null);
+  const [messages, setMessages] = useState<ThreadMessage[]>([]);
+  const [timingsByMessageId, setTimingsByMessageId] = useState<TimingMap>(() =>
+    loadTimingMap(),
+  );
+  const [streamingMessageId, setStreamingMessageId] = useState<string | null>(null);
+  const [statusText, setStatusText] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
   const abortRef = useRef<AbortController | null>(null);
 
-  useEffect(() => {
-    if (initialThreadId === activeConversationRef.current) return;
-    activeConversationRef.current = initialThreadId;
-    setThreadId(initialThreadId);
-    setInterrupt(null);
-    setError(null);
-    setLastFailedPrompt(null);
-    setMessages(loadThreadMessages(initialThreadId));
-  }, [initialThreadId]);
+  const hydrateConversation = useCallback(async (convId: string) => {
+    const detail = await apiRequest<ConversationDetailPayload>(
+      `/api/v1/chat/conversations/${convId}`,
+    );
+    setConversationId(detail.id);
+    setThreadId(detail.thread_id ?? null);
 
-  useEffect(() => {
-    if (!threadId || messages.length === 0) return;
-    const clean = messages
-      .filter((m) => m.content.trim().length > 0)
-      .map(({ isStreaming: _ignored, ...rest }) => rest);
-    if (clean.length > 0) {
-      localStorage.setItem(threadMessagesKey(threadId), JSON.stringify(clean));
+    let map = loadTimingMap();
+    const pendingLatest = readLatestTiming(detail.id);
+    if (pendingLatest && detail.messages.length > 0) {
+      const lastAssistant = [...detail.messages]
+        .reverse()
+        .find((m) => m.role === "assistant");
+      if (lastAssistant && !map[lastAssistant.id]) {
+        map = saveMessageTiming(lastAssistant.id, pendingLatest);
+      }
+      clearLatestTiming(detail.id);
     }
-  }, [threadId, messages]);
 
-  useEffect(() => {
-    return () => {
-      abortRef.current?.abort();
-    };
+    setTimingsByMessageId(map);
+    setMessages(
+      detail.messages.map((m) => ({
+        id: m.id,
+        role: m.role,
+        content: m.content,
+        timing: map[m.id] ?? null,
+      })),
+    );
   }, []);
 
-  const appendMessage = useCallback(
-    (role: ChatMessage["role"], content: string, isStreaming = false) => {
-      const id = crypto.randomUUID();
-      setMessages((prev) => [...prev, { id, role, content, isStreaming }]);
-      return id;
-    },
-    [],
-  );
+  useEffect(() => {
+    if (!initialConversationId) return;
+    void hydrateConversation(initialConversationId);
+  }, [hydrateConversation, initialConversationId]);
 
-  const handleStopStreaming = useCallback(() => {
+  const stopStreaming = useCallback(() => {
     abortRef.current?.abort();
     abortRef.current = null;
-    setMessages((prev) => {
-      const cleaned = prev
-        .map((m) => (m.isStreaming ? { ...m, isStreaming: false } : m))
-        .filter((m) => m.content.trim().length > 0);
-      if (cleaned.length === 1 && cleaned[0].role === "user" && !activeConversationRef.current) {
-        setInput(cleaned[0].content);
-        return [];
-      }
-      return cleaned;
-    });
-    setLoading(false);
+    setStreamingMessageId(null);
+    setStatusText(null);
   }, []);
 
-  const ensureConversation = useCallback(
-    async (titleSeed: string): Promise<string> => {
-      if (activeConversationRef.current) {
-        return activeConversationRef.current;
-      }
-      const title = titleSeed.slice(0, 48);
-      const created = await createConversation({
-        title,
-        model_id: modelId || null,
-      });
-      activeConversationRef.current = created.id;
-      setThreadId(created.id);
-      onThreadSaved?.({
-        id: created.id,
-        title,
-        updatedAt: new Date().toISOString(),
-      });
-      return created.id;
-    },
-    [modelId, onThreadSaved],
-  );
-
-  const submitPrompt = useCallback(
-    async (promptText: string, skipAppendUser = false) => {
-      const trimmed = promptText.trim();
-      if (!trimmed || loading) return;
+  const sendPrompt = useCallback(
+    async (opts: {
+      content: string;
+      modelId?: string | null;
+      modelIdentifier?: string | null;
+      maxTokens?: number;
+      useStream?: boolean;
+      useAgent?: boolean;
+    }) => {
+      const trimmed = opts.content.trim();
+      if (!trimmed) return;
 
       setError(null);
-      setLastFailedPrompt(null);
-      setInput("");
-
-      if (!skipAppendUser) {
-        appendMessage("user", trimmed);
-      }
-      setLoading(true);
-
-      let conversationId: string;
-      try {
-        conversationId = await ensureConversation(trimmed);
-      } catch (err) {
-        setError(err instanceof ApiError ? err.message : "Failed to create conversation");
-        setLastFailedPrompt(trimmed);
-        setLoading(false);
-        return;
+      let activeConvId = conversationId;
+      if (!activeConvId) {
+        const created = await createConversation({
+          title: trimmed.slice(0, 60) || "New Chat",
+          model_id: opts.modelId ?? null,
+        });
+        activeConvId = created.id;
+        setConversationId(created.id);
+        setThreadId(created.thread_id ?? null);
       }
 
-      if (!streamEnabled) {
+      const tempUserId = `temp-user-${crypto.randomUUID()}`;
+      const tempAssistantId = `temp-assistant-${crypto.randomUUID()}`;
+      const turnStartedAt = performance.now();
+      let firstChunkAt: number | null = null;
+      let capturedTiming: StreamTiming | null = null;
+
+      setMessages((prev) => [
+        ...prev,
+        { id: tempUserId, role: "user", content: trimmed },
+        { id: tempAssistantId, role: "assistant", content: "", timing: null },
+      ]);
+
+      const useStream = opts.useStream ?? true;
+
+      if (!useStream) {
+        setStreamingMessageId(tempAssistantId);
+        setStatusText("Thinking...");
         try {
-          const res = await sendConversationMessage(conversationId, {
+          const res = await sendConversationMessage(activeConvId, {
             content: trimmed,
-            model_id: modelId || null,
-            use_agent: true,
+            model_id: opts.modelId ?? null,
+            model_identifier: opts.modelIdentifier ?? null,
+            max_tokens: opts.maxTokens ?? 8192,
+            use_agent: opts.useAgent ?? true,
           });
-          if (res.output) {
-            appendMessage("assistant", res.output);
-          }
-          setInterrupt(res.interrupt);
-          if (res.error) {
-            setError(res.error);
-          }
+          const totalMs = Math.round((performance.now() - turnStartedAt) * 10) / 10;
+          const timing: StreamTiming = { total_ms: totalMs };
+          writeLatestTiming(activeConvId, timing);
+          const nextMap = saveMessageTiming(tempAssistantId, timing);
+          setTimingsByMessageId(nextMap);
+
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === tempAssistantId
+                ? {
+                    ...m,
+                    content: res.output ?? "",
+                    timing,
+                  }
+                : m,
+            ),
+          );
+          await hydrateConversation(activeConvId);
         } catch (err) {
-          setError(err instanceof ApiError ? err.message : "Failed to send message");
-          setLastFailedPrompt(trimmed);
+          setError(err instanceof Error ? err.message : "Failed to send message");
+          setMessages((prev) => prev.filter((m) => m.id !== tempAssistantId));
         } finally {
-          setLoading(false);
+          setStreamingMessageId(null);
+          setStatusText(null);
         }
         return;
       }
 
-      const assistantMsgId = appendMessage("assistant", "", true);
       const controller = new AbortController();
       abortRef.current = controller;
+      setStreamingMessageId(tempAssistantId);
+      setStatusText("Thinking...");
 
       try {
         await streamConversationTurn(
-          conversationId,
+          activeConvId,
           {
             content: trimmed,
-            model_id: modelId || null,
-            use_agent: true,
+            model_id: opts.modelId ?? null,
+            model_identifier: opts.modelIdentifier ?? null,
+            max_tokens: opts.maxTokens ?? 8192,
+            use_agent: opts.useAgent ?? true,
           },
           {
             signal: controller.signal,
-            onChunk: (delta) => {
+            onThreadId: (tid) => setThreadId(tid),
+            onChunk: (chunk) => {
+              if (firstChunkAt === null) {
+                firstChunkAt = performance.now();
+              }
+              setStatusText(null);
               setMessages((prev) =>
                 prev.map((m) =>
-                  m.id === assistantMsgId ? { ...m, content: m.content + delta } : m,
+                  m.id === tempAssistantId ? { ...m, content: m.content + chunk } : m,
                 ),
               );
             },
-            onInterrupt: (pending) => setInterrupt(pending),
+            onTiming: (timing) => {
+              const clientTotalMs =
+                Math.round((performance.now() - turnStartedAt) * 10) / 10;
+              const clientTtftMs =
+                firstChunkAt !== null
+                  ? Math.round((firstChunkAt - turnStartedAt) * 10) / 10
+                  : null;
+              capturedTiming = {
+                first_event_ms: timing.first_event_ms ?? clientTtftMs,
+                first_delta_ms: timing.first_delta_ms ?? clientTtftMs,
+                total_ms: timing.total_ms ?? clientTotalMs,
+                event_count: timing.event_count,
+              };
+              writeLatestTiming(activeConvId!, capturedTiming);
+              const nextMap = saveMessageTiming(tempAssistantId, capturedTiming);
+              setTimingsByMessageId(nextMap);
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === tempAssistantId ? { ...m, timing: capturedTiming } : m,
+                ),
+              );
+            },
           },
         );
-        setMessages((prev) =>
-          prev
-            .map((m) => (m.id === assistantMsgId ? { ...m, isStreaming: false } : m))
-            .filter((m) => !(m.id === assistantMsgId && m.content.length === 0)),
-        );
+
+        await hydrateConversation(activeConvId);
       } catch (err) {
-        if (err instanceof DOMException && err.name === "AbortError") {
-          return;
+        if ((err as { name?: string })?.name !== "AbortError") {
+          setError(err instanceof Error ? err.message : "Stream failed");
         }
-        setError(err instanceof ApiError ? err.message : "Streaming failed");
-        setLastFailedPrompt(trimmed);
-        setMessages((prev) => prev.filter((m) => m.id !== assistantMsgId));
+        setMessages((prev) =>
+          prev.filter((m) => !(m.id === tempAssistantId && m.content.trim().length === 0)),
+        );
       } finally {
         abortRef.current = null;
-        setLoading(false);
+        setStreamingMessageId(null);
+        setStatusText(null);
       }
     },
-    [appendMessage, ensureConversation, loading, modelId, streamEnabled],
-  );
-
-  const handleDecision = useCallback(
-    async (approved: boolean, note?: string) => {
-      if (!threadId || !interrupt || loading) return;
-      setError(null);
-      setLoading(true);
-
-      try {
-        const res = await resumeConversation(threadId, {
-          approved,
-          note: note ?? null,
-        });
-        setInterrupt(res.interrupt);
-        if (res.output) {
-          appendMessage("assistant", res.output);
-        }
-        if (res.error) {
-          setError(res.error);
-        }
-      } catch (err) {
-        setError(err instanceof ApiError ? err.message : "Failed to resume conversation");
-      } finally {
-        setLoading(false);
-      }
-    },
-    [appendMessage, interrupt, loading, threadId],
+    [conversationId, hydrateConversation],
   );
 
   return {
+    conversationId,
     threadId,
     messages,
-    input,
-    setInput,
-    interrupt,
-    loading,
+    timingsByMessageId,
+    streamingMessageId,
+    statusText,
     error,
-    lastFailedPrompt,
-    canStop: loading && Boolean(abortRef.current),
-    submitPrompt,
-    handleStopStreaming,
-    handleDecision,
+    sendPrompt,
+    stopStreaming,
+    hydrateConversation,
   };
 }

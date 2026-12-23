@@ -1,4 +1,5 @@
 import { useEffect, useRef, type FormEvent, type KeyboardEvent } from "react";
+import { Button } from "@/components/ui";
 
 interface ComposerProps {
   value: string;
@@ -55,23 +56,30 @@ export function Composer({
         />
 
         {canStop ? (
-          <button
+          <Button
             type="button"
+            variant="primary"
+            size="icon"
             onClick={onStop}
             title="Stop generating"
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-slate-900 text-xs text-white transition hover:bg-slate-700 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-white"
+            aria-label="Stop generating"
+            className="shrink-0 text-xs"
           >
             ■
-          </button>
+          </Button>
         ) : (
-          <button
+          <Button
             type="submit"
+            variant="primary"
+            size="icon"
+            loading={loading}
             disabled={loading || disabled || !value.trim()}
             title="Send message"
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-slate-900 text-sm font-semibold text-white transition hover:bg-slate-700 disabled:bg-slate-300 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-white dark:disabled:bg-slate-700 dark:disabled:text-slate-400"
+            aria-label="Send message"
+            className="shrink-0 text-sm font-semibold"
           >
             ↑
-          </button>
+          </Button>
         )}
       </form>
       <p className="mt-2 text-center text-[11px] text-slate-400 dark:text-slate-500">

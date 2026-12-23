@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from "react";
+import { Badge, Button, Card, Input, Select } from "@/components/ui";
 import type { Citation, RagQueryRequest, RagQueryResponse, RagSearchMode } from "../api/types";
 import { CitationInspector } from "./CitationInspector";
 
@@ -52,7 +53,7 @@ export function RagQueryPanel({
           className={`mx-0.5 inline-flex items-center rounded px-1.5 py-0.5 text-xs font-semibold transition ${
             isSelected
               ? "bg-indigo-600 text-white"
-              : "bg-indigo-100 text-indigo-800 hover:bg-indigo-200"
+              : "bg-indigo-100 text-indigo-800 hover:bg-indigo-200 dark:bg-indigo-950/80 dark:text-indigo-200 dark:hover:bg-indigo-900"
           }`}
           title={found ? `${found.title} (Chunk #${found.chunk_index})` : `Citation ${citationNumber}`}
         >
@@ -63,45 +64,54 @@ export function RagQueryPanel({
   };
 
   return (
-    <section className="flex flex-col gap-4 rounded-lg border bg-white p-5">
+    <Card className="flex flex-col gap-4">
       <div>
-        <h2 className="text-lg font-semibold">2. Hybrid RAG Query &amp; Citations</h2>
-        <p className="text-xs text-slate-500">
+        <div className="flex items-center gap-2">
+          <span className="flex h-5 w-5 items-center justify-center rounded-full bg-indigo-600 text-[11px] font-semibold text-white">
+            2
+          </span>
+          <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            Hybrid RAG Query &amp; Citations
+          </h2>
+        </div>
+        <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
           Click inline citation badges to inspect source snippets and hybrid similarity scores.
         </p>
       </div>
 
       <form onSubmit={handleSubmit} className="flex flex-col gap-3">
         <div className="flex gap-2">
-          <input
+          <Input
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Ask a question grounded in your indexed documents..."
-            className="flex-1 rounded border px-3 py-2 text-sm"
+            className="flex-1"
             required
           />
-          <button
+          <Button
             type="submit"
+            variant="primary"
+            loading={querying}
             disabled={querying || !query.trim()}
-            className="rounded bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
+            className="shrink-0 bg-indigo-600 text-white hover:bg-indigo-500 dark:bg-indigo-600 dark:text-white dark:hover:bg-indigo-500"
           >
             {querying ? "Searching..." : "Ask"}
-          </button>
+          </Button>
         </div>
 
-        <div className="flex flex-wrap items-center gap-6 text-xs text-slate-600">
+        <div className="flex flex-wrap items-center gap-5 text-xs text-slate-600 tabular-nums dark:text-slate-300">
           <label className="flex items-center gap-2">
-            <span>Mode:</span>
-            <select
+            <span>Mode</span>
+            <Select
               value={mode}
               onChange={(e) => setMode(e.target.value as RagSearchMode)}
-              className="rounded border px-2 py-1"
+              className="w-auto rounded-lg px-2.5 py-1 text-xs"
             >
               <option value="hybrid">hybrid</option>
               <option value="vector">vector</option>
               <option value="keyword">keyword</option>
-            </select>
+            </Select>
           </label>
           <label className="flex items-center gap-2">
             <span>Vector Weight: {vectorWeight.toFixed(2)}</span>
@@ -112,57 +122,68 @@ export function RagQueryPanel({
               step={0.05}
               value={vectorWeight}
               onChange={(e) => setVectorWeight(Number(e.target.value))}
+              className="accent-indigo-600"
             />
           </label>
           <label className="flex items-center gap-2">
-            <span>Top K:</span>
-            <input
+            <span>Top K</span>
+            <Input
               type="number"
               min={1}
               max={20}
               value={topK}
               onChange={(e) => setTopK(Number(e.target.value))}
-              className="w-16 rounded border px-2 py-1"
+              className="w-16 px-2 py-1 text-xs"
             />
           </label>
         </div>
       </form>
 
       {result && (
-        <div className="flex flex-col gap-4 border-t pt-4">
-          <div className="rounded-lg bg-slate-50 p-4 text-sm leading-relaxed whitespace-pre-wrap text-slate-900">
+        <div className="flex flex-col gap-4 border-t border-slate-200 pt-4 dark:border-slate-800">
+          <div className="rounded-xl border border-slate-200/80 bg-slate-50 p-4 text-sm leading-relaxed whitespace-pre-wrap text-slate-900 dark:border-slate-800 dark:bg-slate-950/70 dark:text-slate-100">
             {renderContextWithChips(result.context_text, result.citations)}
           </div>
 
           {selectedCitation && <CitationInspector citation={selectedCitation} />}
 
           <div>
-            <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500">
+            <h3 className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
               Citations ({result.citations.length})
             </h3>
             <div className="flex flex-col gap-2">
-              {result.citations.map((c) => (
-                <button
-                  key={`${c.chunk_id}-${c.citation_index}`}
-                  type="button"
-                  onClick={() => onSelectCitation(c)}
-                  className="rounded border p-3 text-left text-xs hover:border-slate-400"
-                >
-                  <div className="flex items-center justify-between font-medium text-slate-800">
-                    <span>
-                      [{c.citation_index}] {c.title} (chunk #{c.chunk_index})
-                    </span>
-                    <span className="rounded bg-slate-100 px-2 py-0.5 font-mono text-[11px]">
-                      score: {c.score.toFixed(4)}
-                    </span>
-                  </div>
-                  <p className="mt-1.5 line-clamp-3 text-slate-600">{c.excerpt}</p>
-                </button>
-              ))}
+              {result.citations.map((c) => {
+                const isSelected = selectedCitation?.chunk_id === c.chunk_id &&
+                  selectedCitation?.citation_index === c.citation_index;
+                return (
+                  <button
+                    key={`${c.chunk_id}-${c.citation_index}`}
+                    type="button"
+                    onClick={() => onSelectCitation(c)}
+                    className={`rounded-xl border p-3 text-left text-xs transition ${
+                      isSelected
+                        ? "border-indigo-500 bg-indigo-50/50 dark:border-indigo-500/70 dark:bg-indigo-950/40"
+                        : "border-slate-200/90 bg-slate-50/60 hover:border-slate-300 dark:border-slate-800 dark:bg-slate-950/60 dark:hover:border-slate-700"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 font-medium text-slate-800 dark:text-slate-100">
+                      <span className="truncate">
+                        [{c.citation_index}] {c.title} (chunk #{c.chunk_index})
+                      </span>
+                      <Badge tone="neutral" className="shrink-0 font-mono text-[10px]">
+                        score: {c.score.toFixed(4)}
+                      </Badge>
+                    </div>
+                    <p className="mt-1.5 line-clamp-3 text-slate-600 dark:text-slate-400">
+                      {c.excerpt}
+                    </p>
+                  </button>
+                );
+              })}
             </div>
           </div>
         </div>
       )}
-    </section>
+    </Card>
   );
 }

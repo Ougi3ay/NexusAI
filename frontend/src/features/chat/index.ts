@@ -9,9 +9,15 @@ export type {
   InterruptPayload,
   StreamCallbacks,
   StreamConversationRequest,
+  StreamTiming,
 } from "./api/types";
 export { Composer } from "./components/Composer";
 export { InterruptCard } from "./components/InterruptCard";
 export { MessageBubble } from "./components/MessageBubble";
-export { useChatThread, type SavedThreadSummary } from "./hooks/useChatThread";
+export { MessageTimingBadge } from "./components/MessageTimingBadge";
+export {
+  useChatThread,
+  type SavedThreadSummary,
+  type ThreadMessage,
+} from "./hooks/useChatThread";
 export { ChatHitlWorkspace } from "./pages/ChatHitlPage";

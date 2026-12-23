@@ -1,3 +1,4 @@
+import { Badge, Card, CodeBlock } from "@/components/ui";
 import type { ToolCallResult } from "../api/types";
 
 interface ToolResultPanelProps {
@@ -5,35 +6,37 @@ interface ToolResultPanelProps {
 }
 
 export function ToolResultPanel({ result }: ToolResultPanelProps) {
+  const formattedOutput =
+    result.output === undefined || result.output === null
+      ? null
+      : typeof result.output === "string"
+        ? result.output
+        : JSON.stringify(result.output, null, 2);
+
   return (
-    <div className="rounded-lg border bg-white p-5 text-xs">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-3">
-        <span className="font-semibold text-slate-900">
-          Status:{" "}
-          <code
-            className={`rounded px-2 py-0.5 ${
-              result.ok ? "bg-emerald-50 text-emerald-700" : "bg-red-50 text-red-700"
-            }`}
-          >
+    <Card className="flex flex-col gap-3 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3 dark:border-slate-800">
+        <div className="flex items-center gap-2">
+          <span className="font-semibold text-slate-900 dark:text-slate-100">Execution Result</span>
+          <Badge tone={result.ok ? "success" : "danger"} dot>
             {result.ok ? "ok" : "error"}
-          </code>
-        </span>
-        <span className="text-slate-500">Duration: {result.duration_ms.toFixed(1)} ms</span>
+          </Badge>
+        </div>
+        <Badge tone="neutral">Duration: {result.duration_ms.toFixed(1)} ms</Badge>
       </div>
 
       {result.error && (
-        <div className="mt-3 rounded border border-amber-300 bg-amber-50 p-3 text-amber-900">
+        <div
+          role="alert"
+          className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200"
+        >
           {result.error}
         </div>
       )}
 
-      {result.output !== undefined && result.output !== null && (
-        <pre className="mt-3 overflow-x-auto rounded bg-slate-950 p-3 font-mono text-slate-100">
-          {typeof result.output === "string"
-            ? result.output
-            : JSON.stringify(result.output, null, 2)}
-        </pre>
+      {formattedOutput !== null && (
+        <CodeBlock className="language-json">{formattedOutput}</CodeBlock>
       )}
-    </div>
+    </Card>
   );
 }
