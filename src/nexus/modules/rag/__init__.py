@@ -1,35 +1,32 @@
-from nexus.modules.rag.chunker import TextChunk, chunk_text
-from nexus.modules.rag.embeddings import (
-    DeterministicHashEmbeddingProvider,
-    EmbeddingProvider,
-)
-from nexus.modules.rag.models import Document, DocumentChunk
+from nexus.modules.rag.chunking import TextChunk, chunk_text
+from nexus.modules.rag.deps import get_rag_repository, get_rag_service
+from nexus.modules.rag.models import EMBEDDING_DIMS, Document, DocumentChunk
+from nexus.modules.rag.repository import RagRepository
 from nexus.modules.rag.router import router
 from nexus.modules.rag.schemas import (
     Citation,
-    DocumentIngestRequest,
-    DocumentIngestResponse,
-    RAGQueryRequest,
-    RAGQueryResponse,
-    SearchQueryRequest,
-    SearchResultItem,
+    DocumentResponse,
+    IngestDocumentRequest,
+    RagQueryRequest,
+    RagQueryResponse,
 )
-from nexus.modules.rag.service import RAGService
+from nexus.modules.rag.service import EmbeddingProvider, RagService
 
 __all__ = [
+    "EMBEDDING_DIMS",
     "Citation",
-    "DeterministicHashEmbeddingProvider",
     "Document",
     "DocumentChunk",
-    "DocumentIngestRequest",
-    "DocumentIngestResponse",
+    "DocumentResponse",
     "EmbeddingProvider",
-    "RAGQueryRequest",
-    "RAGQueryResponse",
-    "RAGService",
-    "SearchQueryRequest",
-    "SearchResultItem",
+    "IngestDocumentRequest",
+    "RagQueryRequest",
+    "RagQueryResponse",
+    "RagRepository",
+    "RagService",
     "TextChunk",
     "chunk_text",
+    "get_rag_repository",
+    "get_rag_service",
     "router",
 ]

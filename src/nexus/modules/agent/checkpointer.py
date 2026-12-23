@@ -16,15 +16,20 @@ def _to_psycopg_conninfo(database_url: str) -> str:
 
 
 @asynccontextmanager
-async def get_postgres_checkpointer() -> AsyncGenerator[AsyncPostgresSaver]:
-    """Yield an initialized AsyncPostgresSaver backed by PostgreSQL."""
+async def get_postgres_checkpointer(
+    *,
+    run_setup: bool = False,
+) -> AsyncGenerator[AsyncPostgresSaver]:
+    """Yield an AsyncPostgresSaver backed by PostgreSQL."""
     settings = get_settings()
     conninfo = _to_psycopg_conninfo(settings.database_url)
     async with await AsyncConnection.connect(
         conninfo,
         autocommit=True,
+        prepare_threshold=None,
         row_factory=dict_row,
     ) as conn:
         checkpointer = AsyncPostgresSaver(conn)
-        await checkpointer.setup()
+        if run_setup:
+            await checkpointer.setup()
         yield checkpointer

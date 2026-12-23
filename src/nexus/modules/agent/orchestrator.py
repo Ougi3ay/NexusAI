@@ -1,3 +1,6 @@
+import asyncio
+import logging
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from typing import Any
@@ -18,6 +21,8 @@ from nexus.modules.agent.schemas import (
 )
 from nexus.modules.models.schemas import CompletionRequest, CompletionResult
 from nexus.modules.models.service import ModelRouter
+
+logger = logging.getLogger(__name__)
 
 
 def _scoped_thread_id(user_id: UUID, thread_id: str) -> str:
@@ -59,15 +64,20 @@ class AgentOrchestrator:
         self,
         session: AsyncSession,
         checkpointer: BaseCheckpointSaver[str] | None = None,
+        *,
+        router_timeout_seconds: float = 45.0,
+        graph_timeout_seconds: float = 120.0,
     ) -> None:
         self._session = session
         self._router = ModelRouter(session)
         self._checkpointer = checkpointer
+        self._router_timeout_seconds = router_timeout_seconds
+        self._graph_timeout_seconds = graph_timeout_seconds
 
     def _checkpointer_ctx(self) -> AbstractAsyncContextManager[BaseCheckpointSaver[Any]]:
         if self._checkpointer is not None:
             return _StaticCheckpointerContext(self._checkpointer)
-        return get_postgres_checkpointer()
+        return get_postgres_checkpointer(run_setup=False)
 
     async def _execute_graph(
         self,
@@ -78,18 +88,55 @@ class AgentOrchestrator:
         model_id: UUID | None,
         runner: Callable[[Any, RunnableConfig], Awaitable[Any]],
     ) -> AgentRunStatus:
+        t0 = time.monotonic()
+        logger.info("agent.checkpointer_enter thread=%s", thread_id)
+
         async with self._checkpointer_ctx() as checkpointer:
+            logger.info(
+                "agent.checkpointer_ready thread=%s elapsed=%.2fs",
+                thread_id,
+                time.monotonic() - t0,
+            )
 
             async def _complete_fn(req: CompletionRequest) -> CompletionResult:
                 scoped_req = req.model_copy(update={"model_id": model_id})
-                return await self._router.complete(user_id=user_id, request=scoped_req)
+                t_llm = time.monotonic()
+                logger.info(
+                    "agent.router_start thread=%s model_id=%s",
+                    thread_id,
+                    model_id,
+                )
+                try:
+                    return await asyncio.wait_for(
+                        self._router.complete(user_id=user_id, request=scoped_req),
+                        timeout=self._router_timeout_seconds,
+                    )
+                finally:
+                    logger.info(
+                        "agent.router_done thread=%s elapsed=%.2fs",
+                        thread_id,
+                        time.monotonic() - t_llm,
+                    )
 
             graph = build_agent_graph(complete_fn=_complete_fn, checkpointer=checkpointer)
             config: RunnableConfig = {
                 "configurable": {"thread_id": _scoped_thread_id(user_id, thread_id)}
             }
 
-            await runner(graph, config)
+            t_graph = time.monotonic()
+            logger.info("agent.graph_start thread=%s", thread_id)
+            try:
+                await asyncio.wait_for(
+                    runner(graph, config),
+                    timeout=self._graph_timeout_seconds,
+                )
+            finally:
+                logger.info(
+                    "agent.graph_done thread=%s elapsed=%.2fs",
+                    thread_id,
+                    time.monotonic() - t_graph,
+                )
+
             snapshot = await graph.aget_state(config)
             values: dict[str, Any] = dict(snapshot.values) if snapshot.values else {}
 

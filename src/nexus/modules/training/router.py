@@ -1,96 +1,85 @@
-from collections.abc import AsyncIterator
-from typing import Annotated
-from uuid import UUID
+from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from redis.asyncio import Redis
-from sqlalchemy.ext.asyncio import AsyncSession
+import uuid
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from nexus.modules.auth.deps import get_current_user
 from nexus.modules.auth.models import User
-from nexus.modules.training.queue import JobQueue, RedisJobQueue
+from nexus.modules.training.deps import get_training_service
 from nexus.modules.training.schemas import (
-    DatasetRegisterRequest,
+    CreateDatasetRequest,
     DatasetResponse,
-    TrainingJobCreate,
+    StartTrainingJobRequest,
     TrainingJobResponse,
 )
 from nexus.modules.training.service import (
-    DatasetValidationError,
-    TrainingResourceNotFoundError,
+    DatasetNotFoundError,
+    TrainingJobNotFoundError,
     TrainingService,
 )
-from nexus.shared.config import get_settings
-from nexus.shared.db.session import get_db_session
 
-router = APIRouter(prefix="/training", tags=["training"])
-
-
-async def get_job_queue() -> AsyncIterator[JobQueue]:
-    """Provide a Redis-backed JobQueue instance and close the client on teardown."""
-    settings = get_settings()
-    redis_url = str(getattr(settings, "redis_url", "redis://localhost:6379/0"))
-    client = Redis.from_url(redis_url)
-    try:
-        yield RedisJobQueue(client)
-    finally:
-        await client.aclose()
+router = APIRouter(prefix="/api/v1/training", tags=["training"])
 
 
 @router.post("/datasets", response_model=DatasetResponse, status_code=status.HTTP_201_CREATED)
-async def register_dataset(
-    payload: DatasetRegisterRequest,
+async def create_dataset(
+    body: CreateDatasetRequest,
     current_user: Annotated[User, Depends(get_current_user)],
-    session: Annotated[AsyncSession, Depends(get_db_session)],
-    queue: Annotated[JobQueue, Depends(get_job_queue)],
+    service: Annotated[TrainingService, Depends(get_training_service)],
 ) -> DatasetResponse:
-    service = TrainingService(session, queue)
-    try:
-        return await service.register_dataset(user_id=current_user.id, payload=payload)
-    except DatasetValidationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=str(exc),
-        ) from exc
+    return await service.create_dataset(user_id=current_user.id, req=body)
+
+
+@router.get("/datasets", response_model=list[DatasetResponse])
+async def list_datasets(
+    current_user: Annotated[User, Depends(get_current_user)],
+    service: Annotated[TrainingService, Depends(get_training_service)],
+) -> list[DatasetResponse]:
+    return await service.list_datasets(current_user.id)
 
 
 @router.post("/jobs", response_model=TrainingJobResponse, status_code=status.HTTP_201_CREATED)
-async def submit_training_job(
-    payload: TrainingJobCreate,
+async def start_job(
+    body: StartTrainingJobRequest,
     current_user: Annotated[User, Depends(get_current_user)],
-    session: Annotated[AsyncSession, Depends(get_db_session)],
-    queue: Annotated[JobQueue, Depends(get_job_queue)],
+    service: Annotated[TrainingService, Depends(get_training_service)],
 ) -> TrainingJobResponse:
-    service = TrainingService(session, queue)
     try:
-        return await service.submit_job(user_id=current_user.id, payload=payload)
-    except TrainingResourceNotFoundError as exc:
+        return await service.start_job(user_id=current_user.id, req=body)
+    except DatasetNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
 
-@router.get("/jobs/{job_id}", response_model=TrainingJobResponse)
-async def get_training_job(
-    job_id: UUID,
+@router.get("/jobs", response_model=list[TrainingJobResponse])
+async def list_jobs(
     current_user: Annotated[User, Depends(get_current_user)],
-    session: Annotated[AsyncSession, Depends(get_db_session)],
-    queue: Annotated[JobQueue, Depends(get_job_queue)],
+    service: Annotated[TrainingService, Depends(get_training_service)],
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+) -> list[TrainingJobResponse]:
+    return await service.list_jobs(current_user.id, limit=limit)
+
+
+@router.get("/jobs/{job_id}", response_model=TrainingJobResponse)
+async def get_job(
+    job_id: uuid.UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    service: Annotated[TrainingService, Depends(get_training_service)],
 ) -> TrainingJobResponse:
-    service = TrainingService(session, queue)
     try:
         return await service.get_job(user_id=current_user.id, job_id=job_id)
-    except TrainingResourceNotFoundError as exc:
+    except TrainingJobNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
 
 @router.post("/jobs/{job_id}/cancel", response_model=TrainingJobResponse)
-async def cancel_training_job(
-    job_id: UUID,
+async def cancel_job(
+    job_id: uuid.UUID,
     current_user: Annotated[User, Depends(get_current_user)],
-    session: Annotated[AsyncSession, Depends(get_db_session)],
-    queue: Annotated[JobQueue, Depends(get_job_queue)],
+    service: Annotated[TrainingService, Depends(get_training_service)],
 ) -> TrainingJobResponse:
-    service = TrainingService(session, queue)
     try:
         return await service.cancel_job(user_id=current_user.id, job_id=job_id)
-    except TrainingResourceNotFoundError as exc:
+    except TrainingJobNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc

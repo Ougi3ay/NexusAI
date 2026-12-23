@@ -1,211 +1,91 @@
-import asyncio
-from collections.abc import Awaitable, Callable
+from __future__ import annotations
+
+import inspect
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
-from uuid import UUID
 
-from pydantic import BaseModel
-from sqlalchemy.ext.asyncio import AsyncSession
-
-from nexus.modules.auth.models import User
-from nexus.modules.observability.models import AuditLog
-from nexus.modules.tools.http_tool import (
-    HttpRequestInput,
-    HttpRequestOutput,
-    execute_http_request,
-)
-from nexus.modules.tools.python_sandbox import (
-    PythonSandboxInput,
-    PythonSandboxOutput,
-    run_python_sandbox,
-)
-from nexus.modules.tools.schemas import (
-    ToolExecutionRequest,
-    ToolExecutionResult,
-    ToolMetadata,
-    ToolPermissionPolicy,
-    ToolRiskLevel,
-)
-
-type ToolHandler[InputT: BaseModel, OutputT: BaseModel] = Callable[
-    [InputT, float], Awaitable[OutputT]
-]
+from pydantic import BaseModel, ValidationError
 
 
 class ToolNotFoundError(LookupError):
-    """Raised when a requested tool name is not in the registry."""
+    """Raised when a requested tool is not registered."""
 
 
-@dataclass
-class RegisteredTool[InputT: BaseModel, OutputT: BaseModel]:
+class ToolValidationError(ValueError):
+    """Raised when LLM/client arguments fail the tool's Pydantic schema."""
+
+
+@dataclass(slots=True)
+class RegisteredTool:
     name: str
     description: str
-    input_model: type[InputT]
-    output_model: type[OutputT]
-    handler: ToolHandler[InputT, OutputT]
-    permission_policy: ToolPermissionPolicy
-    timeout_seconds: float = 10.0
+    args_schema: type[BaseModel]
+    handler: Callable[[BaseModel], Any]
+    requires_approval: bool = False
+    timeout_seconds: float = 15.0
 
-    def to_metadata(self) -> ToolMetadata:
-        return ToolMetadata(
-            name=self.name,
-            description=self.description,
-            input_schema=self.input_model.model_json_schema(),
-            output_schema=self.output_model.model_json_schema(),
-            permission_policy=self.permission_policy,
-            timeout_seconds=self.timeout_seconds,
-        )
+    def to_openai_tool(self) -> dict[str, Any]:
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": self.args_schema.model_json_schema(),
+            },
+        }
 
 
 class ToolRegistry:
-    """Dynamic tool registry enforcing schemas, RBAC permissions, timeouts, and audit logs."""
+    """Thread-safe in-memory registry of callable tools."""
 
-    def __init__(self, session: AsyncSession) -> None:
-        self._session = session
-        self._tools: dict[str, RegisteredTool[Any, Any]] = {}
-        self._register_default_tools()
+    def __init__(self) -> None:
+        self._tools: dict[str, RegisteredTool] = {}
 
-    def _register_default_tools(self) -> None:
-        self.register(
-            RegisteredTool(
-                name="python_sandbox",
-                description="Execute restricted Python calculations and data analysis.",
-                input_model=PythonSandboxInput,
-                output_model=PythonSandboxOutput,
-                handler=run_python_sandbox,
-                permission_policy=ToolPermissionPolicy(
-                    allowed_roles=["user", "developer", "admin"],
-                    risk_level=ToolRiskLevel.EXECUTE,
-                    requires_approval=False,
-                ),
-                timeout_seconds=5.0,
-            )
-        )
-        self.register(
-            RegisteredTool(
-                name="http_request",
-                description="Send a controlled HTTP GET or POST request to an external URL.",
-                input_model=HttpRequestInput,
-                output_model=HttpRequestOutput,
-                handler=execute_http_request,
-                permission_policy=ToolPermissionPolicy(
-                    allowed_roles=["developer", "admin"],
-                    risk_level=ToolRiskLevel.WRITE,
-                    requires_approval=True,
-                ),
-                timeout_seconds=10.0,
-            )
-        )
-
-    def register(self, tool: RegisteredTool[Any, Any]) -> None:
-        self._tools[tool.name] = tool
-
-    def list_tools(self) -> list[ToolMetadata]:
-        return [t.to_metadata() for t in self._tools.values()]
-
-    async def _write_audit(
+    def register(
         self,
         *,
-        user_id: UUID,
-        tool_name: str,
-        status: str,
-        details: dict[str, object],
-    ) -> UUID:
-        log = AuditLog(
-            user_id=user_id,
-            action="tool.execute",
-            resource_type="tool",
-            resource_id=tool_name,
-            status=status,
-            details=details,
+        name: str,
+        description: str,
+        args_schema: type[BaseModel],
+        handler: Callable[[BaseModel], Any],
+        requires_approval: bool = False,
+        timeout_seconds: float = 15.0,
+    ) -> None:
+        self._tools[name] = RegisteredTool(
+            name=name,
+            description=description,
+            args_schema=args_schema,
+            handler=handler,
+            requires_approval=requires_approval,
+            timeout_seconds=timeout_seconds,
         )
-        self._session.add(log)
-        await self._session.flush()
-        await self._session.refresh(log)
-        return log.id
 
-    async def execute(
-        self,
-        *,
-        user: User,
-        request: ToolExecutionRequest,
-    ) -> ToolExecutionResult:
-        tool = self._tools.get(request.tool_name)
+    def get(self, name: str) -> RegisteredTool:
+        tool = self._tools.get(name)
         if tool is None:
-            raise ToolNotFoundError(f"Tool '{request.tool_name}' is not registered")
+            raise ToolNotFoundError(f"Tool '{name}' is not registered")
+        return tool
 
-        if user.role not in tool.permission_policy.allowed_roles:
-            audit_id = await self._write_audit(
-                user_id=user.id,
-                tool_name=tool.name,
-                status="denied",
-                details={"reason": "role_not_allowed", "role": user.role},
-            )
-            return ToolExecutionResult(
-                tool_name=tool.name,
-                status="denied",
-                error=f"Role '{user.role}' is not permitted to run tool '{tool.name}'",
-                audit_log_id=audit_id,
-            )
+    def list_tools(self) -> list[RegisteredTool]:
+        return list(self._tools.values())
 
-        if tool.permission_policy.requires_approval and not request.approved:
-            audit_id = await self._write_audit(
-                user_id=user.id,
-                tool_name=tool.name,
-                status="approval_required",
-                details={"reason": "explicit_approval_required"},
-            )
-            return ToolExecutionResult(
-                tool_name=tool.name,
-                status="approval_required",
-                error=f"Tool '{tool.name}' requires explicit approval before execution",
-                audit_log_id=audit_id,
-            )
+    def export_openai_schemas(self, names: list[str] | None = None) -> list[dict[str, Any]]:
+        selected = (
+            [self.get(n) for n in names]
+            if names is not None
+            else list(self._tools.values())
+        )
+        return [t.to_openai_tool() for t in selected]
 
-        parsed_input = tool.input_model.model_validate(request.arguments)
-        effective_timeout = request.timeout_seconds or tool.timeout_seconds
-
+    async def invoke(self, name: str, raw_args: dict[str, Any]) -> Any:
+        tool = self.get(name)
         try:
-            raw_output = await asyncio.wait_for(
-                tool.handler(parsed_input, effective_timeout),
-                timeout=effective_timeout,
-            )
-            validated_output = tool.output_model.model_validate(raw_output.model_dump())
-            audit_id = await self._write_audit(
-                user_id=user.id,
-                tool_name=tool.name,
-                status="success",
-                details={"timeout_seconds": effective_timeout},
-            )
-            return ToolExecutionResult(
-                tool_name=tool.name,
-                status="success",
-                output=validated_output.model_dump(),
-                audit_log_id=audit_id,
-            )
-        except TimeoutError:
-            audit_id = await self._write_audit(
-                user_id=user.id,
-                tool_name=tool.name,
-                status="timeout",
-                details={"timeout_seconds": effective_timeout},
-            )
-            return ToolExecutionResult(
-                tool_name=tool.name,
-                status="timeout",
-                error=f"Tool '{tool.name}' timed out after {effective_timeout}s",
-                audit_log_id=audit_id,
-            )
-        except Exception as exc:
-            audit_id = await self._write_audit(
-                user_id=user.id,
-                tool_name=tool.name,
-                status="error",
-                details={"error": str(exc)},
-            )
-            return ToolExecutionResult(
-                tool_name=tool.name,
-                status="error",
-                error=str(exc),
-                audit_log_id=audit_id,
-            )
+            validated = tool.args_schema.model_validate(raw_args)
+        except ValidationError as exc:
+            raise ToolValidationError(f"Invalid arguments for '{name}': {exc}") from exc
+
+        result = tool.handler(validated)
+        if inspect.isawaitable(result):
+            return await result
+        return result

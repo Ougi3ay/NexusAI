@@ -1,8 +1,10 @@
+from __future__ import annotations
+
 import uuid
-from decimal import Decimal
+from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import ForeignKey, Integer, Numeric, String, Text
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text, func
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -10,13 +12,15 @@ from nexus.shared.db.base import Base, TimestampMixin
 
 if TYPE_CHECKING:
     from nexus.modules.auth.models import User
-    from nexus.modules.models.models import LLMModel
 
 
 class Conversation(Base, TimestampMixin):
-    """Conversation thread owned by a user."""
+    """Tenant-scoped chat thread bound to an optional LangGraph checkpointer thread."""
 
-    __tablename__ = "conversations"
+    __tablename__ = "chat_conversations"
+    __table_args__ = (
+        Index("ix_chat_conversations_user_updated", "user_id", "updated_at"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     user_id: Mapped[uuid.UUID] = mapped_column(
@@ -25,50 +29,61 @@ class Conversation(Base, TimestampMixin):
         nullable=False,
         index=True,
     )
-    title: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    default_model_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True),
-        ForeignKey("llm_models.id", ondelete="SET NULL"),
-        nullable=True,
-    )
-    system_prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
-    extra_metadata: Mapped[dict[str, object]] = mapped_column(
-        "metadata",
-        JSONB,
-        default=dict,
-        nullable=False,
-    )
-
-    user: Mapped["User"] = relationship()
-    default_model: Mapped["LLMModel | None"] = relationship()
-    messages: Mapped[list["Message"]] = relationship(
-        back_populates="conversation",
-        cascade="all, delete-orphan",
-        order_by="Message.created_at",
-    )
-
-
-class Message(Base, TimestampMixin):
-    """Individual message within a conversation thread."""
-
-    __tablename__ = "messages"
-
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    conversation_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True),
-        ForeignKey("conversations.id", ondelete="CASCADE"),
-        nullable=False,
-        index=True,
-    )
-    role: Mapped[str] = mapped_column(String(32), nullable=False)
-    content: Mapped[str] = mapped_column(Text, nullable=False)
+    title: Mapped[str] = mapped_column(String(255), default="New Chat", nullable=False)
+    thread_id: Mapped[str] = mapped_column(String(128), unique=True, index=True, nullable=False)
     model_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("llm_models.id", ondelete="SET NULL"),
         nullable=True,
     )
-    prompt_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    completion_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    cost_usd: Mapped[Decimal] = mapped_column(Numeric(12, 6), default=Decimal("0"), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(32),
+        default="idle",
+        nullable=False,
+    )  # idle | streaming | interrupted | error
+
+    user: Mapped["User"] = relationship(back_populates="conversations")
+    messages: Mapped[list["Message"]] = relationship(
+        back_populates="conversation",
+        cascade="all, delete-orphan",
+        order_by="Message.seq",
+    )
+
+
+class Message(Base):
+    """Ordered message turn inside a Conversation."""
+
+    __tablename__ = "chat_messages"
+    __table_args__ = (
+        Index("ix_chat_messages_conv_seq", "conversation_id", "seq"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    conversation_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("chat_conversations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    role: Mapped[str] = mapped_column(String(32), nullable=False)  # system | user | assistant | tool
+    content: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    tool_calls_json: Mapped[list[dict[str, object]]] = mapped_column(
+        JSONB,
+        default=list,
+        nullable=False,
+    )
+    tool_call_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    citations_json: Mapped[list[dict[str, object]]] = mapped_column(
+        JSONB,
+        default=list,
+        nullable=False,
+    )
+    metadata_json: Mapped[dict[str, object]] = mapped_column(JSONB, default=dict, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
 
     conversation: Mapped[Conversation] = relationship(back_populates="messages")

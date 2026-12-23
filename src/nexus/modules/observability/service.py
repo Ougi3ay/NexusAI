@@ -1,64 +1,174 @@
-import re
+from __future__ import annotations
 
-from nexus.modules.observability.metrics import metrics_registry
-from nexus.modules.observability.schemas import (
-    EvalCaseInput,
-    EvalCaseResult,
-    EvalRunRequest,
-    EvalRunResponse,
-)
+import json
+import logging
+import time
+import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from decimal import Decimal
+from typing import Any
 
-_CITATION_PATTERN = re.compile(r"\[\d+\]")
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from nexus.modules.observability.models import TraceRun, TraceSpan
+from nexus.modules.observability.repository import ObservabilityRepository
+from nexus.shared.middleware.trace import current_request_id, current_trace_id
+
+logger = logging.getLogger("nexus.observability")
 
 
-def _evaluate_case(case: EvalCaseInput) -> EvalCaseResult:
-    reasons: list[str] = []
-    answer_lower = case.answer.lower()
+class RunNotFoundError(LookupError):
+    """Raised when a TraceRun does not exist."""
 
-    if case.expected_keywords:
-        matched = sum(1 for kw in case.expected_keywords if kw.lower() in answer_lower)
-        coverage = matched / len(case.expected_keywords)
-    else:
-        coverage = 1.0
 
-    if coverage < 1.0:
-        reasons.append(f"Keyword coverage {coverage:.0%} below 100%")
+@dataclass(slots=True)
+class SpanRecorder:
+    """Mutable handle passed into an active span context manager."""
 
-    has_citation = bool(_CITATION_PATTERN.search(case.answer))
-    if case.require_citations and not has_citation:
-        reasons.append("Missing required inline citation marker such as [1]")
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: Decimal = Decimal("0")
+    attributes: dict[str, Any] | None = None
 
-    within_budget = case.tokens_used <= case.max_tokens_allowed
-    if not within_budget:
-        reasons.append(
-            f"Token usage ({case.tokens_used}) exceeded budget ({case.max_tokens_allowed})"
+
+def log_event(event: str, **fields: Any) -> None:
+    """Emit a structured JSON log line enriched with active request/trace IDs."""
+    payload = {
+        "event": event,
+        "trace_id": current_trace_id.get(),
+        "request_id": current_request_id.get(),
+        **fields,
+    }
+    logger.info(json.dumps(payload, default=str))
+
+
+class ObservabilityService:
+    """Application service for trace runs, spans, structured events, and metrics."""
+
+    def __init__(self, repo: ObservabilityRepository) -> None:
+        self.repo = repo
+
+    @classmethod
+    def from_session(cls, session: AsyncSession) -> ObservabilityService:
+        return cls(repo=ObservabilityRepository(session))
+
+    async def start_run(
+        self,
+        *,
+        user_id: uuid.UUID | None,
+        name: str,
+        trace_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> TraceRun:
+        resolved_trace_id = trace_id or current_trace_id.get() or str(uuid.uuid4())
+        run = await self.repo.create_run(
+            trace_id=resolved_trace_id,
+            user_id=user_id,
+            name=name,
+            metadata_json=dict(metadata or {}),
         )
+        log_event("run.started", run_id=str(run.id), name=name, trace_id=resolved_trace_id)
+        return run
 
-    passed = len(reasons) == 0
-    return EvalCaseResult(
-        case_id=case.case_id,
-        passed=passed,
-        keyword_coverage=round(coverage, 4),
-        citation_present=has_citation,
-        within_token_budget=within_budget,
-        reasons=reasons,
-    )
+    async def finish_run(
+        self,
+        run_id: uuid.UUID,
+        *,
+        status: str = "ok",
+        started_monotonic: float | None = None,
+        total_tokens: int = 0,
+        cost_usd: Decimal = Decimal("0"),
+        error_message: str | None = None,
+    ) -> TraceRun:
+        run = await self.repo.get_run(run_id)
+        if run is None:
+            raise RunNotFoundError(f"TraceRun {run_id} not found")
 
-
-class EvalService:
-    """Runs deterministic quality, citation, and token-budget evaluations."""
-
-    def run_suite(self, request: EvalRunRequest) -> EvalRunResponse:
-        results = [_evaluate_case(c) for c in request.cases]
-        passed_count = sum(1 for r in results if r.passed)
-        total_count = len(results)
-        pass_rate = round(passed_count / total_count, 4) if total_count else 0.0
-        metrics_registry.record_eval_run(passed_count=passed_count)
-
-        return EvalRunResponse(
-            suite_name=request.suite_name,
-            total_cases=total_count,
-            passed_cases=passed_count,
-            pass_rate=pass_rate,
-            results=results,
+        duration_ms = (
+            int((time.perf_counter() - started_monotonic) * 1000)
+            if started_monotonic is not None
+            else run.duration_ms
         )
+        finished = await self.repo.finish_run(
+            run,
+            status=status,
+            duration_ms=max(duration_ms, 0),
+            total_tokens=total_tokens,
+            cost_usd=cost_usd,
+            ended_at=datetime.now(UTC),
+            error_message=error_message,
+        )
+        log_event(
+            "run.finished",
+            run_id=str(run.id),
+            status=status,
+            duration_ms=finished.duration_ms,
+            total_tokens=total_tokens,
+            cost_usd=str(cost_usd),
+        )
+        return finished
+
+    @asynccontextmanager
+    async def span(
+        self,
+        *,
+        run_id: uuid.UUID,
+        kind: str,
+        name: str,
+        parent_span_id: uuid.UUID | None = None,
+        attributes: dict[str, Any] | None = None,
+    ) -> AsyncIterator[SpanRecorder]:
+        recorder = SpanRecorder(attributes=dict(attributes or {}))
+        started = time.perf_counter()
+        status = "ok"
+        error_message: str | None = None
+        try:
+            yield recorder
+        except Exception as exc:
+            status = "error"
+            error_message = str(exc)
+            raise
+        finally:
+            duration_ms = max(int((time.perf_counter() - started) * 1000), 0)
+            span_row: TraceSpan = await self.repo.create_span(
+                run_id=run_id,
+                parent_span_id=parent_span_id,
+                kind=kind,
+                name=name,
+                status=status,
+                duration_ms=duration_ms,
+                input_tokens=recorder.input_tokens,
+                output_tokens=recorder.output_tokens,
+                cost_usd=recorder.cost_usd,
+                attributes=recorder.attributes or {},
+                error_message=error_message,
+            )
+            log_event(
+                "span.recorded",
+                span_id=str(span_row.id),
+                run_id=str(run_id),
+                kind=kind,
+                name=name,
+                status=status,
+                duration_ms=duration_ms,
+            )
+
+    async def list_runs(self, user_id: uuid.UUID, *, limit: int = 50) -> list[TraceRun]:
+        return await self.repo.list_runs(user_id, limit=limit)
+
+    async def get_metrics_summary(self, user_id: uuid.UUID) -> dict[str, Any]:
+        total_runs, error_runs, avg_ms, total_tokens, total_cost = (
+            await self.repo.summarize_metrics(user_id)
+        )
+        error_rate = (error_runs / total_runs) if total_runs else 0.0
+        return {
+            "runs_total": total_runs,
+            "error_runs": error_runs,
+            "error_rate": round(error_rate, 4),
+            "avg_duration_ms": round(avg_ms, 2),
+            "total_tokens": total_tokens,
+            "total_cost_usd": total_cost,
+        }

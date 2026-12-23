@@ -1,178 +1,200 @@
-from uuid import UUID
+from __future__ import annotations
 
-from sqlalchemy import Float, cast, func, select
-from sqlalchemy.ext.asyncio import AsyncSession
+import hashlib
+import uuid
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from typing import Protocol
 
-from nexus.modules.models.schemas import ChatTurn, CompletionRequest
-from nexus.modules.models.service import ModelRouter
-from nexus.modules.rag.chunker import chunk_text
-from nexus.modules.rag.embeddings import (
-    DeterministicHashEmbeddingProvider,
-    EmbeddingProvider,
-)
-from nexus.modules.rag.models import Document, DocumentChunk
+from nexus.modules.observability.service import ObservabilityService, SpanRecorder, log_event
+from nexus.modules.rag.chunking import chunk_text
+from nexus.modules.rag.models import Document
+from nexus.modules.rag.repository import RagRepository
 from nexus.modules.rag.schemas import (
     Citation,
-    DocumentIngestRequest,
-    DocumentIngestResponse,
-    RAGQueryRequest,
-    RAGQueryResponse,
-    SearchQueryRequest,
-    SearchResultItem,
+    DocumentResponse,
+    IngestDocumentRequest,
+    RagQueryRequest,
+    RagQueryResponse,
 )
 
 
-class RAGService:
-    """Handles document ingestion, hybrid pgvector + keyword search, and grounded answers."""
+class EmbeddingProvider(Protocol):
+    async def embed(self, texts: list[str]) -> list[list[float]]: ...
+
+
+class RagService:
+    """Application service for document ingestion, hybrid search, and citations."""
 
     def __init__(
         self,
-        session: AsyncSession,
-        embedding_provider: EmbeddingProvider | None = None,
+        repo: RagRepository,
+        embedder: EmbeddingProvider | None = None,
+        observability: ObservabilityService | None = None,
     ) -> None:
-        self._session = session
-        self._embedder: EmbeddingProvider = (
-            embedding_provider or DeterministicHashEmbeddingProvider()
-        )
-        self._router = ModelRouter(session)
+        self.repo = repo
+        self.embedder = embedder
+        self.observability = observability
+
+    @asynccontextmanager
+    async def _retrieval_span(
+        self,
+        *,
+        run_id: uuid.UUID | None,
+        mode: str,
+        top_k: int,
+    ) -> AsyncGenerator[SpanRecorder | None]:
+        if self.observability is None or run_id is None:
+            yield None
+            return
+        async with self.observability.span(
+            run_id=run_id,
+            kind="retrieval",
+            name=f"rag.{mode}",
+            attributes={"mode": mode, "top_k": top_k},
+        ) as recorder:
+            yield recorder
 
     async def ingest_document(
-        self, *, user_id: UUID, payload: DocumentIngestRequest
-    ) -> DocumentIngestResponse:
-        doc = Document(
+        self,
+        *,
+        user_id: uuid.UUID,
+        req: IngestDocumentRequest,
+    ) -> DocumentResponse:
+        content_hash = hashlib.sha256(req.content.encode("utf-8")).hexdigest()
+        existing = await self.repo.get_document_by_hash(user_id, content_hash)
+        if existing is not None:
+            docs = dict(await self.repo.list_documents(user_id))
+            return DocumentResponse(
+                id=existing.id,
+                title=existing.title,
+                source_uri=existing.source_uri,
+                status=existing.status,
+                chunk_count=docs.get(existing.id, 0),
+                created_at=existing.created_at,
+            )
+
+        chunks = chunk_text(
+            req.content,
+            chunk_size=req.chunk_size,
+            chunk_overlap=req.chunk_overlap,
+        )
+        embeddings: list[list[float] | None] = [None] * len(chunks)
+        if chunks and self.embedder is not None:
+            vectors = await self.embedder.embed([c.content for c in chunks])
+            embeddings = list(vectors)
+
+        doc = await self.repo.create_document(
             user_id=user_id,
-            title=payload.title,
-            source_uri=payload.source_uri,
-            content_type=payload.content_type,
-            extra_metadata=payload.metadata,
+            title=req.title,
+            source_uri=req.source_uri,
+            content_hash=content_hash,
+            metadata_json=dict(req.metadata),
         )
-        self._session.add(doc)
-        await self._session.flush()
-        await self._session.refresh(doc)
-
-        text_chunks = chunk_text(
-            payload.content,
-            chunk_size=payload.chunk_size,
-            chunk_overlap=payload.chunk_overlap,
-        )
-        vectors = await self._embedder.embed_texts([c.content for c in text_chunks])
-
-        for item, vec in zip(text_chunks, vectors, strict=True):
-            self._session.add(
-                DocumentChunk(
-                    document_id=doc.id,
-                    chunk_index=item.chunk_index,
-                    content=item.content,
-                    token_count=item.token_count,
-                    embedding=vec,
-                    extra_metadata={"source_uri": payload.source_uri},
-                )
-            )
-
-        await self._session.flush()
-        return DocumentIngestResponse(
-            document_id=doc.id,
-            title=doc.title,
-            chunks_created=len(text_chunks),
-        )
-
-    async def search(self, *, user_id: UUID, request: SearchQueryRequest) -> list[SearchResultItem]:
-        query_vec = (await self._embedder.embed_texts([request.query]))[0]
-        ts_vector = func.to_tsvector("english", DocumentChunk.content)
-        ts_query = func.plainto_tsquery("english", request.query)
-        fts_score = cast(func.coalesce(func.ts_rank_cd(ts_vector, ts_query), 0.0), Float)
-        vector_sim = cast(1.0 - DocumentChunk.embedding.cosine_distance(query_vec), Float)
-
-        keyword_weight = 1.0 - request.vector_weight
-        hybrid_score = (
-            cast(request.vector_weight, Float) * vector_sim
-            + cast(keyword_weight, Float) * fts_score
-        ).label("hybrid_score")
-
-        stmt = (
-            select(
-                DocumentChunk.id,
-                DocumentChunk.document_id,
-                Document.title,
-                DocumentChunk.chunk_index,
-                DocumentChunk.content,
-                hybrid_score,
-            )
-            .join(Document, DocumentChunk.document_id == Document.id)
-            .where(
-                Document.user_id == user_id,
-                DocumentChunk.embedding.is_not(None),
-            )
-        )
-        if request.document_ids:
-            stmt = stmt.where(Document.id.in_(request.document_ids))
-
-        stmt = stmt.order_by(hybrid_score.desc()).limit(request.top_k)
-        rows = (await self._session.execute(stmt)).all()
-
-        return [
-            SearchResultItem(
-                chunk_id=row.id,
-                document_id=row.document_id,
-                document_title=row.title,
-                chunk_index=row.chunk_index,
-                content=row.content,
-                score=float(row.hybrid_score or 0.0),
-            )
-            for row in rows
+        payloads = [
+            {
+                "chunk_index": chunk.chunk_index,
+                "content": chunk.content,
+                "token_count": chunk.token_count,
+                "start_char": chunk.start_char,
+                "end_char": chunk.end_char,
+                "embedding": embeddings[idx],
+                "metadata_json": {"title": req.title},
+            }
+            for idx, chunk in enumerate(chunks)
         ]
-
-    async def query_with_citations(
-        self, *, user_id: UUID, request: RAGQueryRequest
-    ) -> RAGQueryResponse:
-        hits = await self.search(
-            user_id=user_id,
-            request=SearchQueryRequest(
-                query=request.query,
-                top_k=request.top_k,
-                vector_weight=request.vector_weight,
-                document_ids=request.document_ids,
-            ),
+        await self.repo.create_chunks(document_id=doc.id, user_id=user_id, chunks=payloads)
+        log_event(
+            "rag.document.ingested",
+            user_id=str(user_id),
+            document_id=str(doc.id),
+            chunks=len(payloads),
         )
+        return DocumentResponse(
+            id=doc.id,
+            title=doc.title,
+            source_uri=doc.source_uri,
+            status=doc.status,
+            chunk_count=len(payloads),
+            created_at=doc.created_at,
+        )
+
+    async def query(
+        self,
+        *,
+        user_id: uuid.UUID,
+        req: RagQueryRequest,
+    ) -> RagQueryResponse:
+        candidate_limit = max(req.top_k * 3, 12)
+        fused: dict[uuid.UUID, tuple[float, str, Document]] = {}
+
+        async with self._retrieval_span(run_id=req.run_id, mode=req.mode, top_k=req.top_k):
+            if req.mode in ("vector", "hybrid") and self.embedder is not None:
+                query_vec = (await self.embedder.embed([req.query]))[0]
+                vec_hits = await self.repo.vector_search(
+                    user_id=user_id,
+                    query_embedding=query_vec,
+                    limit=candidate_limit,
+                    document_ids=req.document_ids,
+                )
+                for rank_idx, (chunk, doc, _) in enumerate(vec_hits, start=1):
+                    rrf = req.vector_weight / (60.0 + rank_idx)
+                    prev_score, _, _ = fused.get(chunk.id, (0.0, chunk.content, doc))
+                    fused[chunk.id] = (prev_score + rrf, chunk.content, doc)
+
+            if req.mode in ("keyword", "hybrid"):
+                kw_weight = 1.0 - req.vector_weight if req.mode == "hybrid" else 1.0
+                kw_hits = await self.repo.keyword_search(
+                    user_id=user_id,
+                    query=req.query,
+                    limit=candidate_limit,
+                    document_ids=req.document_ids,
+                )
+                for rank_idx, (chunk, doc, _) in enumerate(kw_hits, start=1):
+                    rrf = kw_weight / (60.0 + rank_idx)
+                    prev_score, _, _ = fused.get(chunk.id, (0.0, chunk.content, doc))
+                    fused[chunk.id] = (prev_score + rrf, chunk.content, doc)
+
+        ranked = sorted(fused.items(), key=lambda kv: kv[1][0], reverse=True)[: req.top_k]
 
         citations: list[Citation] = []
         context_blocks: list[str] = []
-        for idx, hit in enumerate(hits, start=1):
+        for idx, (chunk_id, (score, content, doc)) in enumerate(ranked, start=1):
+            excerpt = content[:300] + ("..." if len(content) > 300 else "")
             citations.append(
                 Citation(
                     citation_index=idx,
-                    document_id=hit.document_id,
-                    chunk_id=hit.chunk_id,
-                    document_title=hit.document_title,
-                    snippet=hit.content[:240],
+                    document_id=doc.id,
+                    chunk_id=chunk_id,
+                    title=doc.title,
+                    source_uri=doc.source_uri,
+                    chunk_index=idx - 1,
+                    score=round(score, 6),
+                    excerpt=excerpt,
                 )
             )
-            context_blocks.append(f"[{idx}] ({hit.document_title}) {hit.content}")
+            context_blocks.append(f"[{idx}] ({doc.title})\n{content}")
 
-        grounded_context = "\n\n".join(context_blocks) if context_blocks else "No matching context."
-        completion = await self._router.complete(
-            user_id=user_id,
-            request=CompletionRequest(
-                model_id=request.model_id,
-                messages=[
-                    ChatTurn(
-                        role="system",
-                        content=(
-                            "Answer strictly using the provided context chunks and cite sources "
-                            "inline as [1], [2], etc. If context is insufficient, state that "
-                            "clearly."
-                        ),
-                    ),
-                    ChatTurn(
-                        role="user",
-                        content=f"Context:\n{grounded_context}\n\nQuestion: {request.query}",
-                    ),
-                ],
-            ),
-        )
-
-        return RAGQueryResponse(
-            answer=completion.content,
+        return RagQueryResponse(
+            query=req.query,
+            mode=req.mode,
             citations=citations,
-            retrieved_chunks=hits,
+            context_text="\n\n---\n\n".join(context_blocks),
         )
+
+    async def list_documents(self, user_id: uuid.UUID) -> list[DocumentResponse]:
+        rows = await self.repo.list_documents(user_id)
+        return [
+            DocumentResponse(
+                id=doc.id,
+                title=doc.title,
+                source_uri=doc.source_uri,
+                status=doc.status,
+                chunk_count=chunk_count,
+                created_at=doc.created_at,
+            )
+            for doc, chunk_count in rows
+        ]
+
+    async def delete_document(self, user_id: uuid.UUID, document_id: uuid.UUID) -> bool:
+        return await self.repo.delete_document(user_id, document_id)

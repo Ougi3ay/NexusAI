@@ -1,6 +1,10 @@
+from nexus.shared.security.fernet import (
+    FernetCipher,
+    SecretCipher,
+    SecretDecryptionError
+)
 from nexus.shared.security.crypto import (
     InvalidTokenError,
-    SecretDecryptionError,
     TokenPayload,
     create_access_token,
     decode_access_token,
@@ -15,6 +19,8 @@ from nexus.shared.security.crypto import (
 __all__ = [
     "TokenPayload",
     "InvalidTokenError",
+    "FernetCipher",
+    "SecretCipher",
     "SecretDecryptionError",
     "create_access_token",
     "decode_access_token",

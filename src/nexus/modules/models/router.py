@@ -1,251 +1,199 @@
-from collections.abc import AsyncIterator
-from decimal import Decimal
-from typing import Annotated
-from uuid import UUID
+from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, status
+import json
+import uuid
+from collections.abc import AsyncIterator
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
-from sqlalchemy import ColumnElement, or_, select
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.modules.auth.deps import get_current_user
 from nexus.modules.auth.models import User
-from nexus.modules.models.health import check_provider_health
-from nexus.modules.models.models import LLMModel, LLMProvider
+from nexus.modules.models.deps import get_model_cipher, get_model_execution_service
+from nexus.modules.models.repository import ModelRepository
 from nexus.modules.models.schemas import (
     CompletionRequest,
     CompletionResult,
-    ModelCapabilities,
-    ProviderType,
+    ModelRegisterRequest,
+    ModelResponse,
+    ModelUpdateRequest,
+    ProviderCreateRequest,
+    ProviderResponse,
 )
 from nexus.modules.models.service import (
+    AllModelsFailedError,
+    ModelAuthError,
+    ModelConflictError,
+    ModelExecutionService,
     ModelNotFoundError,
-    ModelRouter,
-    ProviderExecutionError,
+    ProviderConfigError,
+    StreamEvent,
 )
-from nexus.shared.db.session import get_db_session
-from nexus.shared.security.crypto import decrypt_secret, encrypt_secret
+from nexus.shared.db.session import get_session_factory
 
-router = APIRouter(prefix="/models", tags=["models"])
-
-
-class ProviderCreateRequest(BaseModel):
-    name: ProviderType
-    base_url: str | None = None
-    api_key: str | None = Field(default=None, min_length=1)
+router = APIRouter(prefix="/api/v1/models", tags=["models"])
 
 
-class ProviderResponse(BaseModel):
-    id: UUID
-    name: ProviderType
-    base_url: str | None
-    is_active: bool
-    is_healthy: bool
+def _format_sse(event_name: str, data: dict[str, Any]) -> str:
+    return f"event: {event_name}\ndata: {json.dumps(data, default=str)}\n\n"
 
 
-class ModelRegisterRequest(BaseModel):
-    provider_id: UUID
-    model_identifier: str = Field(min_length=1, max_length=128)
-    display_name: str = Field(min_length=1, max_length=128)
-    capabilities: ModelCapabilities = Field(default_factory=ModelCapabilities)
-    input_cost_per_1k: Decimal = Field(default=Decimal("0"), ge=Decimal("0"))
-    output_cost_per_1k: Decimal = Field(default=Decimal("0"), ge=Decimal("0"))
-    fallback_model_id: UUID | None = None
-
-
-class ModelResponse(BaseModel):
-    id: UUID
-    provider_id: UUID
-    model_identifier: str
-    display_name: str
-    capabilities: dict[str, object]
-    input_cost_per_1k: Decimal
-    output_cost_per_1k: Decimal
-    fallback_model_id: UUID | None
-    is_active: bool
-
-
-def _provider_filter(user_id: UUID) -> ColumnElement[bool]:
-    return or_(LLMProvider.user_id == user_id, LLMProvider.user_id.is_(None))
-
-
-@router.post("/providers", response_model=ProviderResponse, status_code=status.HTTP_201_CREATED)
-async def create_provider(
-    payload: ProviderCreateRequest,
-    current_user: Annotated[User, Depends(get_current_user)],
-    session: Annotated[AsyncSession, Depends(get_db_session)],
-) -> ProviderResponse:
-    encrypted_key = encrypt_secret(payload.api_key) if payload.api_key else None
-    provider = LLMProvider(
-        user_id=current_user.id,
-        name=payload.name.value,
-        base_url=payload.base_url,
-        encrypted_api_key=encrypted_key,
-        is_active=True,
-        is_healthy=True,
-    )
-    session.add(provider)
-    await session.flush()
-    await session.refresh(provider)
-
-    return ProviderResponse(
-        id=provider.id,
-        name=ProviderType(provider.name),
-        base_url=provider.base_url,
-        is_active=provider.is_active,
-        is_healthy=provider.is_healthy,
-    )
-
-
-@router.post("/providers/{provider_id}/health", response_model=ProviderResponse)
-async def run_provider_health_check(
-    provider_id: UUID,
-    current_user: Annotated[User, Depends(get_current_user)],
-    session: Annotated[AsyncSession, Depends(get_db_session)],
-) -> ProviderResponse:
-    stmt = select(LLMProvider).where(
-        LLMProvider.id == provider_id,
-        _provider_filter(current_user.id),
-    )
-    provider = (await session.execute(stmt)).scalar_one_or_none()
-    if provider is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Provider not found")
-
-    api_key = decrypt_secret(provider.encrypted_api_key) if provider.encrypted_api_key else None
-    await check_provider_health(provider, api_key)
-    await session.flush()
-    await session.refresh(provider)
-
-    return ProviderResponse(
-        id=provider.id,
-        name=ProviderType(provider.name),
-        base_url=provider.base_url,
-        is_active=provider.is_active,
-        is_healthy=provider.is_healthy,
-    )
-
-
-@router.post("", response_model=ModelResponse, status_code=status.HTTP_201_CREATED)
-async def register_model(
-    payload: ModelRegisterRequest,
-    current_user: Annotated[User, Depends(get_current_user)],
-    session: Annotated[AsyncSession, Depends(get_db_session)],
-) -> ModelResponse:
-    stmt = select(LLMProvider).where(
-        LLMProvider.id == payload.provider_id,
-        _provider_filter(current_user.id),
-    )
-    provider = (await session.execute(stmt)).scalar_one_or_none()
-    if provider is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Provider not found")
-
-    model = LLMModel(
-        provider_id=provider.id,
-        model_identifier=payload.model_identifier,
-        display_name=payload.display_name,
-        capabilities=payload.capabilities.model_dump(),
-        input_cost_per_1k=payload.input_cost_per_1k,
-        output_cost_per_1k=payload.output_cost_per_1k,
-        fallback_model_id=payload.fallback_model_id,
-        is_active=True,
-    )
-    session.add(model)
-    await session.flush()
-    await session.refresh(model)
-
-    return ModelResponse(
-        id=model.id,
-        provider_id=model.provider_id,
-        model_identifier=model.model_identifier,
-        display_name=model.display_name,
-        capabilities=model.capabilities,
-        input_cost_per_1k=model.input_cost_per_1k,
-        output_cost_per_1k=model.output_cost_per_1k,
-        fallback_model_id=model.fallback_model_id,
-        is_active=model.is_active,
-    )
+def _serialize_stream_event(event: StreamEvent) -> str:
+    payload = {
+        "kind": event.kind,
+        "model_id": str(event.model_id) if event.model_id else None,
+        "model_identifier": event.model_identifier,
+        "used_fallback": event.used_fallback,
+        **event.payload,
+    }
+    return _format_sse(event.kind, payload)
 
 
 @router.post("/complete", response_model=CompletionResult)
-async def complete_chat(
-    payload: CompletionRequest,
+async def complete_model(
+    body: CompletionRequest,
     current_user: Annotated[User, Depends(get_current_user)],
-    session: Annotated[AsyncSession, Depends(get_db_session)],
+    execution_service: Annotated[ModelExecutionService, Depends(get_model_execution_service)],
 ) -> CompletionResult:
-    router_service = ModelRouter(session)
+    """Execute a non-streaming completion with fallback, retries, and usage logging."""
     try:
-        return await router_service.complete(user_id=current_user.id, request=payload)
+        return await execution_service.complete(user_id=current_user.id, req=body)
     except ModelNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-    except ProviderExecutionError as exc:
+    except (ModelAuthError, ProviderConfigError) as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except AllModelsFailedError as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
 
 
 @router.post("/stream")
-async def stream_chat(
-    payload: CompletionRequest,
+async def stream_model(
+    body: CompletionRequest,
+    request: Request,
     current_user: Annotated[User, Depends(get_current_user)],
-    session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> StreamingResponse:
-    router_service = ModelRouter(session)
-    try:
-        stream = router_service.stream_complete(user_id=current_user.id, request=payload)
-    except ModelNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    """Stream normalized SSE events using a stream-scoped DB session after auth."""
+    user_id: uuid.UUID = current_user.id
+    cipher = get_model_cipher()
+    session_factory = get_session_factory()
 
-    async def _event_generator() -> AsyncIterator[str]:
-        async for chunk in stream:
-            yield f"data: {chunk}\n\n"
-        yield "data: [DONE]\n\n"
+    async def event_generator() -> AsyncIterator[str]:
+        stream_error: str | None = None
+        async with session_factory() as stream_session:
+            try:
+                repo = ModelRepository(stream_session)
+                execution_service = ModelExecutionService(repo=repo, cipher=cipher)
 
-    return StreamingResponse(_event_generator(), media_type="text/event-stream")
+                async for event in execution_service.stream_complete(user_id=user_id, req=body):
+                    if await request.is_disconnected():
+                        break
+                    yield _serialize_stream_event(event)
+
+                await stream_session.commit()
+            except ModelNotFoundError as exc:
+                await stream_session.rollback()
+                stream_error = str(exc)
+                yield _format_sse("error", {"code": "model_not_found", "message": stream_error})
+            except (ModelAuthError, ProviderConfigError) as exc:
+                await stream_session.rollback()
+                stream_error = str(exc)
+                yield _format_sse("error", {"code": "auth_or_config", "message": stream_error})
+            except AllModelsFailedError as exc:
+                await stream_session.rollback()
+                stream_error = str(exc)
+                yield _format_sse("error", {"code": "upstream_failed", "message": stream_error})
+            except Exception as exc:
+                await stream_session.rollback()
+                stream_error = str(exc)
+                yield _format_sse("error", {"code": "internal_error", "message": stream_error})
+
+        if stream_error is None:
+            yield _format_sse("done", {"status": "completed"})
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.get("/providers", response_model=list[ProviderResponse])
-async def list_providers(
+async def list_providers_endpoint(
     current_user: Annotated[User, Depends(get_current_user)],
-    session: Annotated[AsyncSession, Depends(get_db_session)],
+    execution_service: Annotated[ModelExecutionService, Depends(get_model_execution_service)],
+    include_inactive: bool = True,
 ) -> list[ProviderResponse]:
-    stmt = (
-        select(LLMProvider).where(_provider_filter(current_user.id)).order_by(LLMProvider.id.desc())
+    return await execution_service.list_providers(
+        current_user.id,
+        include_inactive=include_inactive,
     )
-    providers = (await session.execute(stmt)).scalars().all()
-    return [
-        ProviderResponse(
-            id=p.id,
-            name=ProviderType(p.name),
-            base_url=p.base_url,
-            is_active=p.is_active,
-            is_healthy=p.is_healthy,
-        )
-        for p in providers
-    ]
+
+
+@router.post("/providers", response_model=ProviderResponse, status_code=status.HTTP_201_CREATED)
+async def create_provider_endpoint(
+    body: ProviderCreateRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    execution_service: Annotated[ModelExecutionService, Depends(get_model_execution_service)],
+) -> ProviderResponse:
+    try:
+        return await execution_service.create_provider(current_user.id, body)
+    except ModelConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except ProviderConfigError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.post("/providers/{provider_id}/health", response_model=ProviderResponse)
+async def check_provider_health_endpoint(
+    provider_id: uuid.UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    execution_service: Annotated[ModelExecutionService, Depends(get_model_execution_service)],
+) -> ProviderResponse:
+    try:
+        return await execution_service.check_provider_health(current_user.id, provider_id)
+    except ModelNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
 
 @router.get("", response_model=list[ModelResponse])
-async def list_models(
+async def list_models_endpoint(
     current_user: Annotated[User, Depends(get_current_user)],
-    session: Annotated[AsyncSession, Depends(get_db_session)],
+    execution_service: Annotated[ModelExecutionService, Depends(get_model_execution_service)],
+    include_inactive: bool = True,
 ) -> list[ModelResponse]:
-    stmt = (
-        select(LLMModel)
-        .join(LLMProvider, LLMModel.provider_id == LLMProvider.id)
-        .where(_provider_filter(current_user.id))
-        .order_by(LLMModel.id.desc())
+    return await execution_service.list_models(
+        current_user.id,
+        include_inactive=include_inactive,
     )
-    models = (await session.execute(stmt)).scalars().all()
-    return [
-        ModelResponse(
-            id=m.id,
-            provider_id=m.provider_id,
-            model_identifier=m.model_identifier,
-            display_name=m.display_name,
-            capabilities=m.capabilities,
-            input_cost_per_1k=m.input_cost_per_1k,
-            output_cost_per_1k=m.output_cost_per_1k,
-            fallback_model_id=m.fallback_model_id,
-            is_active=m.is_active,
-        )
-        for m in models
-    ]
+
+
+@router.post("", response_model=ModelResponse, status_code=status.HTTP_201_CREATED)
+async def register_model_endpoint(
+    body: ModelRegisterRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    execution_service: Annotated[ModelExecutionService, Depends(get_model_execution_service)],
+) -> ModelResponse:
+    try:
+        return await execution_service.register_model(current_user.id, body)
+    except ModelNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ModelConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+
+@router.patch("/{model_id}", response_model=ModelResponse)
+async def update_model_endpoint(
+    model_id: uuid.UUID,
+    body: ModelUpdateRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    execution_service: Annotated[ModelExecutionService, Depends(get_model_execution_service)],
+) -> ModelResponse:
+    try:
+        return await execution_service.update_model(current_user.id, model_id, body)
+    except ModelNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc

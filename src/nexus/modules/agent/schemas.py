@@ -1,37 +1,48 @@
-from typing import Literal
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, Field
 
-
-class AgentRunStatus(BaseModel):
-    """Status returned after invoking or resuming an agent run."""
-
-    thread_id: str
-    status: Literal["completed", "interrupted", "failed"]
-    response: str | None = None
-    interrupt_payload: dict[str, object] | None = None
-    steps_executed: int = 0
-    tokens_used: int = 0
-    error: str | None = None
+from nexus.modules.models.schemas import ChatTurn, ToolCall
+from nexus.modules.rag.schemas import Citation
 
 
 class AgentRunRequest(BaseModel):
-    """Request to start or continue a stateful agent thread."""
-
-    thread_id: str = Field(min_length=1, max_length=128)
-    prompt: str = Field(min_length=1)
+    thread_id: str | None = Field(default=None, max_length=128)
+    messages: list[ChatTurn] = Field(min_length=1)
     model_id: UUID | None = None
-    system_prompt: str | None = None
-    max_steps: int = Field(default=6, ge=1, le=25)
-    max_tokens: int = Field(default=4096, ge=64, le=128_000)
-    require_approval_for_keywords: list[str] = Field(
-        default_factory=lambda: ["delete all", "drop table", "transfer funds"]
-    )
+    model_identifier: str | None = None
+    tool_names: list[str] | None = None
+    auto_bind_tools: bool = True
+    max_steps: int = Field(default=8, ge=1, le=25)
+    temperature: float = Field(default=0.3, ge=0.0, le=2.0)
+    max_tokens: int = Field(default=2048, ge=1, le=128_000)
 
 
 class AgentResumeRequest(BaseModel):
-    """Payload used to resume a paused (interrupted) LangGraph run."""
-
     thread_id: str = Field(min_length=1, max_length=128)
-    decision: bool | dict[str, object]
+    approved: bool
+    note: str | None = Field(default=None, max_length=500)
+
+
+class InterruptPayload(BaseModel):
+    tool_call_id: str
+    tool_name: str
+    arguments: dict[str, Any]
+    reason: str
+
+
+class AgentRunResponse(BaseModel):
+    run_id: UUID
+    thread_id: str
+    status: Literal["running", "interrupted", "completed", "failed"]
+    output: str = ""
+    tool_calls: list[ToolCall] = Field(default_factory=list)
+    citations: list[Citation] = Field(default_factory=list)
+    interrupt: InterruptPayload | None = None
+    error: str | None = None
+    created_at: datetime
+    ended_at: datetime | None = None

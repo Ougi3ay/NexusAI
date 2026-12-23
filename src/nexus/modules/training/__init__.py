@@ -1,53 +1,42 @@
-from nexus.modules.training.models import TrainingDataset, TrainingJob
-from nexus.modules.training.queue import (
-    CANCEL_KEY_PREFIX,
-    TRAINING_QUEUE_KEY,
-    JobQueue,
-    RedisJobQueue,
+from nexus.modules.training.deps import (
+    get_training_queue,
+    get_training_repository,
+    get_training_service,
 )
-from nexus.modules.training.router import get_job_queue, router
+from nexus.modules.training.models import Dataset, TrainingJob
+from nexus.modules.training.queue import InMemoryTrainingQueue, RedisTrainingQueue, TrainingQueue
+from nexus.modules.training.repository import TrainingRepository
+from nexus.modules.training.router import router
 from nexus.modules.training.schemas import (
-    DatasetRegisterRequest,
+    CreateDatasetRequest,
     DatasetResponse,
-    FineTuneMethod,
-    Hyperparameters,
-    JobStatus,
-    TrainingJobCreate,
+    DatasetSample,
+    StartTrainingJobRequest,
     TrainingJobResponse,
 )
 from nexus.modules.training.service import (
-    DatasetValidationError,
-    TrainingResourceNotFoundError,
+    DatasetNotFoundError,
+    TrainingJobNotFoundError,
     TrainingService,
-)
-from nexus.modules.training.worker import (
-    SimulatedTrainerBackend,
-    TrainerBackend,
-    process_single_training_job,
-    worker_loop,
 )
 
 __all__ = [
-    "CANCEL_KEY_PREFIX",
-    "DatasetRegisterRequest",
+    "CreateDatasetRequest",
+    "Dataset",
+    "DatasetNotFoundError",
     "DatasetResponse",
-    "DatasetValidationError",
-    "FineTuneMethod",
-    "Hyperparameters",
-    "JobQueue",
-    "JobStatus",
-    "RedisJobQueue",
-    "SimulatedTrainerBackend",
-    "TrainerBackend",
-    "TRAINING_QUEUE_KEY",
-    "TrainingDataset",
+    "DatasetSample",
+    "InMemoryTrainingQueue",
+    "RedisTrainingQueue",
+    "StartTrainingJobRequest",
     "TrainingJob",
-    "TrainingJobCreate",
+    "TrainingJobNotFoundError",
     "TrainingJobResponse",
-    "TrainingResourceNotFoundError",
+    "TrainingQueue",
+    "TrainingRepository",
     "TrainingService",
-    "get_job_queue",
-    "process_single_training_job",
+    "get_training_queue",
+    "get_training_repository",
+    "get_training_service",
     "router",
-    "worker_loop",
 ]

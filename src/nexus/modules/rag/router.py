@@ -1,49 +1,56 @@
+from __future__ import annotations
+
+import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends
-from sqlalchemy.ext.asyncio import AsyncSession
+from fastapi import APIRouter, Depends, HTTPException, status
 
 from nexus.modules.auth.deps import get_current_user
 from nexus.modules.auth.models import User
+from nexus.modules.rag.deps import get_rag_service
 from nexus.modules.rag.schemas import (
-    DocumentIngestRequest,
-    DocumentIngestResponse,
-    RAGQueryRequest,
-    RAGQueryResponse,
-    SearchQueryRequest,
-    SearchResultItem,
+    DocumentResponse,
+    IngestDocumentRequest,
+    RagQueryRequest,
+    RagQueryResponse,
 )
-from nexus.modules.rag.service import RAGService
-from nexus.shared.db.session import get_db_session
+from nexus.modules.rag.service import RagService
 
-router = APIRouter(prefix="/rag", tags=["rag"])
+router = APIRouter(prefix="/api/v1/rag", tags=["rag"])
 
 
-@router.post("/ingest", response_model=DocumentIngestResponse)
+@router.post("/documents", response_model=DocumentResponse, status_code=status.HTTP_201_CREATED)
 async def ingest_document(
-    payload: DocumentIngestRequest,
+    body: IngestDocumentRequest,
     current_user: Annotated[User, Depends(get_current_user)],
-    session: Annotated[AsyncSession, Depends(get_db_session)],
-) -> DocumentIngestResponse:
-    service = RAGService(session)
-    return await service.ingest_document(user_id=current_user.id, payload=payload)
+    service: Annotated[RagService, Depends(get_rag_service)],
+) -> DocumentResponse:
+    return await service.ingest_document(user_id=current_user.id, req=body)
 
 
-@router.post("/search", response_model=list[SearchResultItem])
-async def hybrid_search(
-    payload: SearchQueryRequest,
+@router.get("/documents", response_model=list[DocumentResponse])
+async def list_documents(
     current_user: Annotated[User, Depends(get_current_user)],
-    session: Annotated[AsyncSession, Depends(get_db_session)],
-) -> list[SearchResultItem]:
-    service = RAGService(session)
-    return await service.search(user_id=current_user.id, request=payload)
+    service: Annotated[RagService, Depends(get_rag_service)],
+) -> list[DocumentResponse]:
+    return await service.list_documents(current_user.id)
 
 
-@router.post("/query", response_model=RAGQueryResponse)
-async def rag_query(
-    payload: RAGQueryRequest,
+@router.delete("/documents/{document_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_document(
+    document_id: uuid.UUID,
     current_user: Annotated[User, Depends(get_current_user)],
-    session: Annotated[AsyncSession, Depends(get_db_session)],
-) -> RAGQueryResponse:
-    service = RAGService(session)
-    return await service.query_with_citations(user_id=current_user.id, request=payload)
+    service: Annotated[RagService, Depends(get_rag_service)],
+) -> None:
+    deleted = await service.delete_document(user_id=current_user.id, document_id=document_id)
+    if not deleted:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
+
+
+@router.post("/query", response_model=RagQueryResponse)
+async def query_rag(
+    body: RagQueryRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    service: Annotated[RagService, Depends(get_rag_service)],
+) -> RagQueryResponse:
+    return await service.query(user_id=current_user.id, req=body)

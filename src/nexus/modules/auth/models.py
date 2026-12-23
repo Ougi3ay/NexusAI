@@ -29,10 +29,13 @@ class User(Base, TimestampMixin):
         back_populates="user",
         cascade="all, delete-orphan",
     )
+    conversations: Mapped[list["Conversation"]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )
 
     if TYPE_CHECKING:
         providers: Mapped[list["LLMProvider"]]
-        conversations: Mapped[list["Conversation"]]
         memories: Mapped[list["Memory"]]
 
 

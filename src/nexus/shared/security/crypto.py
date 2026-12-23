@@ -1,14 +1,21 @@
+from __future__ import annotations
+
 import hashlib
 import secrets
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 from uuid import UUID
 
 import jwt
-from cryptography.fernet import Fernet, InvalidToken
 from pwdlib import PasswordHash
 from pydantic import BaseModel
 
 from nexus.shared.config import get_settings
+from nexus.shared.security.fernet import (
+    FernetCipher,
+    SecretCipher,
+    SecretDecryptionError,
+)
 
 _password_hasher = PasswordHash.recommended()
 
@@ -21,31 +28,29 @@ class TokenPayload(BaseModel):
     exp: datetime
 
 
-class SecretDecryptionError(ValueError):
-    """Raised when an encrypted secret cannot be decrypted with the active key."""
-
-
 class InvalidTokenError(ValueError):
     """Raised when a JWT token is malformed, expired, or invalid."""
 
 
-def _get_fernet() -> Fernet:
-    settings = get_settings()
-    key = settings.encryption_key.get_secret_value().encode("utf-8")
-    return Fernet(key)
+@lru_cache
+def get_default_cipher() -> FernetCipher:
+    """Return the cached settings-backed FernetCipher instance."""
+    return FernetCipher.from_settings()
 
 
-def encrypt_secret(plaintext: str) -> bytes:
+def encrypt_secret(plaintext: str, cipher: SecretCipher | None = None) -> bytes:
     """Encrypt a plaintext secret (such as an LLM provider API key) using Fernet."""
-    return _get_fernet().encrypt(plaintext.encode("utf-8"))
+    active_cipher = cipher if cipher is not None else get_default_cipher()
+    return active_cipher.encrypt(plaintext)
 
 
-def decrypt_secret(ciphertext: bytes) -> str:
+def decrypt_secret(ciphertext: bytes, cipher: SecretCipher | None = None) -> str:
     """Decrypt a Fernet-encrypted secret back to plaintext."""
+    active_cipher = cipher if cipher is not None else get_default_cipher()
     try:
-        return _get_fernet().decrypt(ciphertext).decode("utf-8")
-    except InvalidToken as exc:
-        raise SecretDecryptionError("Failed to decrypt stored secret") from exc
+        return active_cipher.decrypt(ciphertext)
+    except SecretDecryptionError:
+        raise
 
 
 def hash_password(password: str) -> str:

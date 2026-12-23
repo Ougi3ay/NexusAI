@@ -1,9 +1,10 @@
+from __future__ import annotations
+
 from typing import Annotated
 
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response, status
-from sqlalchemy.ext.asyncio import AsyncSession
 
-from nexus.modules.auth.deps import get_current_user
+from nexus.modules.auth.deps import get_auth_service, get_current_user
 from nexus.modules.auth.models import User
 from nexus.modules.auth.schemas import (
     LoginRequest,
@@ -14,17 +15,14 @@ from nexus.modules.auth.schemas import (
 )
 from nexus.modules.auth.service import (
     AuthError,
-    authenticate_user,
+    AuthService,
     clear_refresh_cookie,
-    register_user,
-    revoke_refresh_token,
-    rotate_refresh_token,
     set_refresh_cookie,
 )
 from nexus.shared.config import get_settings
-from nexus.shared.db.session import get_db_session
+from nexus.shared.response import APIResponse
 
-router = APIRouter(prefix="/auth", tags=["auth"])
+router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
 
 
 def _to_http_exception(exc: AuthError) -> HTTPException:
@@ -35,10 +33,10 @@ def _to_http_exception(exc: AuthError) -> HTTPException:
 @router.post("/register", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
 async def register(
     payload: RegisterRequest,
-    session: Annotated[AsyncSession, Depends(get_db_session)],
+    auth_service: Annotated[AuthService, Depends(get_auth_service)],
 ) -> UserResponse:
     try:
-        user = await register_user(session=session, email=payload.email, password=payload.password)
+        user = await auth_service.register_user(email=payload.email, password=payload.password)
     except AuthError as exc:
         raise _to_http_exception(exc) from exc
 
@@ -54,11 +52,10 @@ async def register(
 async def login(
     payload: LoginRequest,
     response: Response,
-    session: Annotated[AsyncSession, Depends(get_db_session)],
+    auth_service: Annotated[AuthService, Depends(get_auth_service)],
 ) -> TokenResponse:
     try:
-        tokens = await authenticate_user(
-            session=session,
+        tokens = await auth_service.authenticate_user(
             email=payload.email,
             password=payload.password,
         )
@@ -73,7 +70,7 @@ async def login(
 async def refresh_session(
     request: Request,
     response: Response,
-    session: Annotated[AsyncSession, Depends(get_db_session)],
+    auth_service: Annotated[AuthService, Depends(get_auth_service)],
     payload: RefreshRequest | None = None,
 ) -> TokenResponse:
     settings = get_settings()
@@ -82,7 +79,7 @@ async def refresh_session(
         raw_token = payload.refresh_token
 
     try:
-        tokens = await rotate_refresh_token(session=session, raw_token=raw_token)
+        tokens = await auth_service.rotate_refresh_token(raw_token=raw_token)
     except AuthError as exc:
         clear_refresh_cookie(response)
         raise _to_http_exception(exc) from exc
@@ -91,22 +88,29 @@ async def refresh_session(
     return TokenResponse(access_token=tokens.access_token, expires_in=tokens.expires_in)
 
 
-@router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
+@router.post(
+    "/logout",
+    response_model=APIResponse[None],
+    status_code=status.HTTP_200_OK,
+)
 async def logout(
     request: Request,
     response: Response,
-    session: Annotated[AsyncSession, Depends(get_db_session)],
+    auth_service: Annotated[AuthService, Depends(get_auth_service)],
     nexus_refresh_token: Annotated[str | None, Cookie()] = None,
     payload: RefreshRequest | None = None,
-) -> None:
+) -> APIResponse[None]:
     settings = get_settings()
     raw_token = (
         request.cookies.get(settings.refresh_cookie_name)
         or nexus_refresh_token
         or (payload.refresh_token if payload else None)
     )
-    await revoke_refresh_token(session=session, raw_token=raw_token)
+    await auth_service.revoke_refresh_token(raw_token=raw_token)
     clear_refresh_cookie(response)
+    return APIResponse(
+        message="Successfully logged out",
+    )
 
 
 @router.get("/me", response_model=UserResponse)

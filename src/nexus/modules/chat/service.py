@@ -1,306 +1,303 @@
+from __future__ import annotations
+
 import json
+import uuid
 from collections.abc import AsyncIterator
-from uuid import UUID
+from typing import Any
 
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
-
+from nexus.modules.agent.schemas import AgentResumeRequest, AgentRunRequest
+from nexus.modules.agent.service import AgentRunNotFoundError, AgentService
 from nexus.modules.chat.models import Conversation, Message
+from nexus.modules.chat.repository import ChatRepository
 from nexus.modules.chat.schemas import (
-    ConversationCreate,
-    ConversationDetail,
-    ConversationSummary,
-    ConversationUpdate,
-    MessageItem,
+    ConversationDetailResponse,
+    ConversationResponse,
+    MessageResponse,
+    ResumeChatRequest,
     SendMessageRequest,
     SendMessageResponse,
 )
-from nexus.modules.models.schemas import ChatTurn, CompletionRequest
-from nexus.modules.models.service import ModelRouter
-
-DEFAULT_TEMPERATURE = 0.7
-DEFAULT_MAX_TOKENS = 2048
+from nexus.modules.models.schemas import ChatTurn, CompletionRequest, ToolCall
+from nexus.modules.models.service import ModelExecutionService
+from nexus.modules.observability.service import log_event
 
 
 class ConversationNotFoundError(LookupError):
-    """Raised when a conversation does not exist or does not belong to the user."""
+    """Raised when a conversation does not exist for the user."""
 
 
-def _estimate_tokens(text: str) -> int:
-    """Fast character-based token estimate (~4 chars per token, minimum 1)."""
-    return max(1, len(text) // 4)
+def _format_sse(event: str, payload: dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(payload, default=str)}\n\n"
 
 
-def build_context_window(
-    *,
-    system_prompt: str | None,
-    history: list[Message],
-    max_context_tokens: int,
-) -> list[ChatTurn]:
-    """Assemble LLM turns preserving system prompt and most recent messages within budget."""
-    turns: list[ChatTurn] = []
-    remaining_budget = max_context_tokens
+class ChatService:
+    """Application service for stateful chat turns, HITL resume, and SSE streaming."""
 
-    if system_prompt and system_prompt.strip():
-        sys_tokens = _estimate_tokens(system_prompt)
-        turns.append(ChatTurn(role="system", content=system_prompt))
-        remaining_budget = max(0, remaining_budget - sys_tokens)
-
-    selected: list[ChatTurn] = []
-    for msg in reversed(history):
-        msg_tokens = _estimate_tokens(msg.content)
-        if selected and msg_tokens > remaining_budget:
-            break
-        selected.append(ChatTurn(role=msg.role, content=msg.content))
-        remaining_budget = max(0, remaining_budget - msg_tokens)
-
-    selected.reverse()
-    turns.extend(selected)
-    return turns
-
-
-def _to_message_item(msg: Message) -> MessageItem:
-    return MessageItem(
-        id=msg.id,
-        conversation_id=msg.conversation_id,
-        role=msg.role,
-        content=msg.content,
-        model_id=msg.model_id,
-        prompt_tokens=msg.prompt_tokens,
-        completion_tokens=msg.completion_tokens,
-        cost_usd=msg.cost_usd,
-        created_at=msg.created_at,
-    )
-
-
-def _to_summary(conv: Conversation) -> ConversationSummary:
-    return ConversationSummary(
-        id=conv.id,
-        title=conv.title,
-        default_model_id=conv.default_model_id,
-        system_prompt=conv.system_prompt,
-        created_at=conv.created_at,
-        updated_at=conv.updated_at,
-    )
-
-
-class ConversationService:
-    """Manages conversation threads, context truncation, and persisted LLM interactions."""
-
-    def __init__(self, session: AsyncSession) -> None:
-        self._session = session
-        self._router = ModelRouter(session)
-
-    async def create_conversation(
-        self, *, user_id: UUID, payload: ConversationCreate
-    ) -> ConversationSummary:
-        conv = Conversation(
-            user_id=user_id,
-            title=payload.title,
-            default_model_id=payload.default_model_id,
-            system_prompt=payload.system_prompt,
-            extra_metadata=payload.metadata,
-        )
-        self._session.add(conv)
-        await self._session.flush()
-        await self._session.refresh(conv)
-        return _to_summary(conv)
-
-    async def list_conversations(
-        self, *, user_id: UUID, limit: int = 50, offset: int = 0
-    ) -> list[ConversationSummary]:
-        stmt = (
-            select(Conversation)
-            .where(Conversation.user_id == user_id)
-            .order_by(Conversation.updated_at.desc())
-            .limit(limit)
-            .offset(offset)
-        )
-        rows = (await self._session.execute(stmt)).scalars().all()
-        return [_to_summary(row) for row in rows]
-
-    async def _get_owned_conversation(
-        self, *, user_id: UUID, conversation_id: UUID, with_messages: bool = False
-    ) -> Conversation:
-        stmt = select(Conversation).where(
-            Conversation.id == conversation_id,
-            Conversation.user_id == user_id,
-        )
-        if with_messages:
-            stmt = stmt.options(selectinload(Conversation.messages))
-
-        conv = (await self._session.execute(stmt)).scalar_one_or_none()
-        if conv is None:
-            raise ConversationNotFoundError("Conversation not found")
-        return conv
-
-    async def _prepare_turn(
+    def __init__(
         self,
         *,
-        user_id: UUID,
-        conversation_id: UUID,
-        payload: SendMessageRequest,
-    ) -> tuple[Conversation, Message, list[ChatTurn], UUID | None]:
-        conv = await self._get_owned_conversation(
-            user_id=user_id,
-            conversation_id=conversation_id,
-            with_messages=True,
-        )
+        repo: ChatRepository,
+        agent_service: AgentService,
+        model_service: ModelExecutionService,
+    ) -> None:
+        self.repo = repo
+        self.agent_service = agent_service
+        self.model_service = model_service
 
-        user_msg = Message(
-            conversation_id=conv.id,
-            role="user",
-            content=payload.content,
-            prompt_tokens=_estimate_tokens(payload.content),
-        )
-        self._session.add(user_msg)
-        await self._session.flush()
-        await self._session.refresh(user_msg)
-
-        if not conv.title:
-            conv.title = payload.content.strip()[:80]
-
-        history = [*conv.messages, user_msg]
-        context_turns = build_context_window(
-            system_prompt=conv.system_prompt,
-            history=history,
-            max_context_tokens=payload.max_context_tokens,
-        )
-        target_model_id = payload.model_id or conv.default_model_id
-        return conv, user_msg, context_turns, target_model_id
-
-    async def get_conversation(self, *, user_id: UUID, conversation_id: UUID) -> ConversationDetail:
-        conv = await self._get_owned_conversation(
-            user_id=user_id,
-            conversation_id=conversation_id,
-            with_messages=True,
-        )
-        return ConversationDetail(
+    def _to_conv_response(self, conv: Conversation) -> ConversationResponse:
+        return ConversationResponse(
             id=conv.id,
             title=conv.title,
-            default_model_id=conv.default_model_id,
-            system_prompt=conv.system_prompt,
+            thread_id=conv.thread_id,
+            model_id=conv.model_id,
+            status=conv.status,
             created_at=conv.created_at,
             updated_at=conv.updated_at,
-            messages=[_to_message_item(m) for m in conv.messages],
         )
 
-    async def update_conversation(
-        self, *, user_id: UUID, conversation_id: UUID, payload: ConversationUpdate
-    ) -> ConversationSummary:
-        conv = await self._get_owned_conversation(user_id=user_id, conversation_id=conversation_id)
-        if payload.title is not None:
-            conv.title = payload.title
-        if payload.default_model_id is not None:
-            conv.default_model_id = payload.default_model_id
-        if payload.system_prompt is not None:
-            conv.system_prompt = payload.system_prompt
+    def _to_msg_response(self, msg: Message) -> MessageResponse:
+        return MessageResponse(
+            id=msg.id,
+            seq=msg.seq,
+            role=msg.role,  # type: ignore[arg-type]
+            content=msg.content,
+            tool_calls=[ToolCall.model_validate(tc) for tc in (msg.tool_calls_json or [])],
+            tool_call_id=msg.tool_call_id,
+            citations=msg.citations_json or [],  # type: ignore[arg-type]
+            created_at=msg.created_at,
+        )
 
-        await self._session.flush()
-        await self._session.refresh(conv)
-        return _to_summary(conv)
+    async def create_conversation(
+        self,
+        *,
+        user_id: uuid.UUID,
+        title: str,
+        model_id: uuid.UUID | None = None,
+    ) -> ConversationResponse:
+        thread_id = f"chat-{uuid.uuid4()}"
+        conv = await self.repo.create_conversation(
+            user_id=user_id,
+            title=title,
+            thread_id=thread_id,
+            model_id=model_id,
+        )
+        return self._to_conv_response(conv)
 
-    async def delete_conversation(self, *, user_id: UUID, conversation_id: UUID) -> None:
-        conv = await self._get_owned_conversation(user_id=user_id, conversation_id=conversation_id)
-        await self._session.delete(conv)
-        await self._session.flush()
+    async def list_conversations(self, user_id: uuid.UUID) -> list[ConversationResponse]:
+        rows = await self.repo.list_conversations(user_id)
+        return [self._to_conv_response(r) for r in rows]
+
+    async def get_conversation(
+        self,
+        user_id: uuid.UUID,
+        conversation_id: uuid.UUID,
+    ) -> ConversationDetailResponse:
+        conv = await self.repo.get_conversation(user_id, conversation_id, with_messages=True)
+        if conv is None:
+            raise ConversationNotFoundError("Conversation not found")
+        return ConversationDetailResponse(
+            **self._to_conv_response(conv).model_dump(),
+            messages=[self._to_msg_response(m) for m in conv.messages],
+        )
+
+    async def delete_conversation(self, user_id: uuid.UUID, conversation_id: uuid.UUID) -> bool:
+        return await self.repo.delete_conversation(user_id, conversation_id)
 
     async def send_message(
         self,
         *,
-        user_id: UUID,
-        conversation_id: UUID,
-        payload: SendMessageRequest,
+        user_id: uuid.UUID,
+        conversation_id: uuid.UUID,
+        req: SendMessageRequest,
     ) -> SendMessageResponse:
-        conv, user_msg, context_turns, target_model_id = await self._prepare_turn(
-            user_id=user_id,
-            conversation_id=conversation_id,
-            payload=payload,
-        )
+        conv = await self.repo.get_conversation(user_id, conversation_id, with_messages=True)
+        if conv is None:
+            raise ConversationNotFoundError("Conversation not found")
 
-        completion = await self._router.complete(
-            user_id=user_id,
-            request=CompletionRequest(
-                model_id=target_model_id,
-                messages=context_turns,
-                temperature=(
-                    DEFAULT_TEMPERATURE if payload.temperature is None else payload.temperature
+        user_msg = await self.repo.append_message(
+            conversation_id=conv.id,
+            role="user",
+            content=req.content,
+        )
+        if conv.title == "New Chat":
+            conv.title = req.content.strip()[:60] or "New Chat"
+
+        history_turns = [
+            ChatTurn(
+                role=m.role,  # type: ignore[arg-type]
+                content=m.content,
+                tool_calls=[ToolCall.model_validate(tc) for tc in (m.tool_calls_json or [])],
+                tool_call_id=m.tool_call_id,
+            )
+            for m in [*conv.messages, user_msg]
+            if m.role in ("system", "user", "assistant", "tool") and (m.content or m.tool_calls_json)
+        ]
+
+        if req.use_agent:
+            agent_res = await self.agent_service.run(
+                user_id=user_id,
+                req=AgentRunRequest(
+                    thread_id=conv.thread_id,
+                    messages=history_turns,
+                    model_id=req.model_id or conv.model_id,
+                    model_identifier=req.model_identifier,
+                    tool_names=req.tool_names,
+                    auto_bind_tools=req.auto_bind_tools,
+                    temperature=req.temperature,
+                    max_tokens=req.max_tokens,
                 ),
-                max_tokens=(
-                    DEFAULT_MAX_TOKENS if payload.max_tokens is None else payload.max_tokens
-                ),
+            )
+            await self.repo.set_status(
+                conv,
+                "interrupted" if agent_res.status == "interrupted" else "idle",
+            )
+            assistant_msg = await self.repo.append_message(
+                conversation_id=conv.id,
+                role="assistant",
+                content=agent_res.output,
+                tool_calls_json=[tc.model_dump(mode="json") for tc in agent_res.tool_calls],
+                citations_json=[c.model_dump(mode="json") for c in agent_res.citations],
+            )
+            return SendMessageResponse(
+                conversation=self._to_conv_response(conv),
+                user_message=self._to_msg_response(user_msg),
+                assistant_message=self._to_msg_response(assistant_msg),
+                interrupt=agent_res.interrupt,
+            )
+
+        comp_res = await self.model_service.complete(
+            user_id,
+            CompletionRequest(
+                model_id=req.model_id or conv.model_id,
+                model_identifier=req.model_identifier,
+                messages=history_turns,
+                temperature=req.temperature,
+                max_tokens=req.max_tokens,
             ),
         )
-
-        assistant_msg = Message(
+        assistant_msg = await self.repo.append_message(
             conversation_id=conv.id,
             role="assistant",
-            content=completion.content,
-            model_id=completion.model_id,
-            prompt_tokens=completion.usage.prompt_tokens,
-            completion_tokens=completion.usage.completion_tokens,
-            cost_usd=completion.usage.cost_usd,
+            content=comp_res.content,
+            tool_calls_json=[tc.model_dump(mode="json") for tc in comp_res.tool_calls],
         )
-        self._session.add(assistant_msg)
-        await self._session.flush()
-        await self._session.refresh(assistant_msg)
-
         return SendMessageResponse(
+            conversation=self._to_conv_response(conv),
+            user_message=self._to_msg_response(user_msg),
+            assistant_message=self._to_msg_response(assistant_msg),
+        )
+
+    async def resume_message(
+        self,
+        *,
+        user_id: uuid.UUID,
+        conversation_id: uuid.UUID,
+        req: ResumeChatRequest,
+    ) -> SendMessageResponse:
+        conv = await self.repo.get_conversation(user_id, conversation_id, with_messages=True)
+        if conv is None:
+            raise ConversationNotFoundError("Conversation not found")
+
+        try:
+            agent_res = await self.agent_service.resume(
+                user_id=user_id,
+                req=AgentResumeRequest(
+                    thread_id=conv.thread_id,
+                    approved=req.approved,
+                    note=req.note,
+                ),
+            )
+        except AgentRunNotFoundError as exc:
+            raise ConversationNotFoundError("No active agent run for conversation") from exc
+
+        await self.repo.set_status(
+            conv,
+            "interrupted" if agent_res.status == "interrupted" else "idle",
+        )
+        last_user = next((m for m in reversed(conv.messages) if m.role == "user"), None)
+        if last_user is None:
+            last_user = await self.repo.append_message(
+                conversation_id=conv.id,
+                role="user",
+                content="[resumed]",
+            )
+        assistant_msg = await self.repo.append_message(
             conversation_id=conv.id,
-            user_message=_to_message_item(user_msg),
-            assistant_message=_to_message_item(assistant_msg),
-            used_fallback=completion.used_fallback,
+            role="assistant",
+            content=agent_res.output,
+            tool_calls_json=[tc.model_dump(mode="json") for tc in agent_res.tool_calls],
+            citations_json=[c.model_dump(mode="json") for c in agent_res.citations],
+        )
+        return SendMessageResponse(
+            conversation=self._to_conv_response(conv),
+            user_message=self._to_msg_response(last_user),
+            assistant_message=self._to_msg_response(assistant_msg),
+            interrupt=agent_res.interrupt,
         )
 
     async def stream_message(
         self,
         *,
-        user_id: UUID,
-        conversation_id: UUID,
-        payload: SendMessageRequest,
+        user_id: uuid.UUID,
+        conversation_id: uuid.UUID,
+        req: SendMessageRequest,
     ) -> AsyncIterator[str]:
-        """Persist user turn, stream SSE delta events, and persist final assistant message."""
-        conv, user_msg, context_turns, target_model_id = await self._prepare_turn(
-            user_id=user_id,
-            conversation_id=conversation_id,
-            payload=payload,
+        conv = await self.repo.get_conversation(user_id, conversation_id, with_messages=True)
+        if conv is None:
+            yield _format_sse("error", {"code": "not_found", "message": "Conversation not found"})
+            return
+
+        await self.repo.append_message(
+            conversation_id=conv.id,
+            role="user",
+            content=req.content,
         )
+        await self.repo.set_status(conv, "streaming")
+
+        history_turns = [
+            ChatTurn(
+                role=m.role,  # type: ignore[arg-type]
+                content=m.content,
+                tool_calls=[ToolCall.model_validate(tc) for tc in (m.tool_calls_json or [])],
+                tool_call_id=m.tool_call_id,
+            )
+            for m in conv.messages
+            if m.role in ("system", "user", "assistant", "tool") and (m.content or m.tool_calls_json)
+        ]
 
         chunks: list[str] = []
-        async for token in self._router.stream_complete(
-            user_id=user_id,
-            request=CompletionRequest(
-                model_id=target_model_id,
-                messages=context_turns,
-                temperature=(
-                    DEFAULT_TEMPERATURE if payload.temperature is None else payload.temperature
+        try:
+            async for event in self.model_service.stream_complete(
+                user_id,
+                CompletionRequest(
+                    model_id=req.model_id or conv.model_id,
+                    model_identifier=req.model_identifier,
+                    messages=history_turns,
+                    temperature=req.temperature,
+                    max_tokens=req.max_tokens,
                 ),
-                max_tokens=(
-                    DEFAULT_MAX_TOKENS if payload.max_tokens is None else payload.max_tokens
-                ),
-            ),
-        ):
-            chunks.append(token)
-            yield f"data: {json.dumps({'type': 'delta', 'content': token})}\n\n"
+            ):
+                if event.kind == "delta":
+                    text = str(event.payload.get("text", ""))
+                    chunks.append(text)
+                yield _format_sse(
+                    event.kind,
+                    {
+                        "kind": event.kind,
+                        "model_identifier": event.model_identifier,
+                        "used_fallback": event.used_fallback,
+                        **event.payload,
+                    },
+                )
 
-        full_content = "".join(chunks)
-        assistant_msg = Message(
-            conversation_id=conv.id,
-            role="assistant",
-            content=full_content,
-            model_id=target_model_id,
-            prompt_tokens=sum(_estimate_tokens(t.content) for t in context_turns),
-            completion_tokens=_estimate_tokens(full_content),
-        )
-        self._session.add(assistant_msg)
-        await self._session.flush()
-        await self._session.refresh(assistant_msg)
-
-        done_payload = {
-            "type": "done",
-            "conversation_id": str(conv.id),
-            "user_message_id": str(user_msg.id),
-            "assistant_message_id": str(assistant_msg.id),
-        }
-        yield f"data: {json.dumps(done_payload)}\n\n"
+            await self.repo.append_message(
+                conversation_id=conv.id,
+                role="assistant",
+                content="".join(chunks),
+            )
+            await self.repo.set_status(conv, "idle")
+            yield _format_sse("done", {"conversation_id": str(conv.id), "status": "completed"})
+        except Exception as exc:
+            await self.repo.set_status(conv, "error")
+            log_event("chat.stream.failed", conversation_id=str(conv.id), error=str(exc))
+            yield _format_sse("error", {"code": "stream_failed", "message": str(exc)})

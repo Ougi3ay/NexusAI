@@ -1,32 +1,32 @@
+from nexus.modules.chat.deps import get_chat_repository, get_chat_service
 from nexus.modules.chat.models import Conversation, Message
+from nexus.modules.chat.repository import ChatRepository
 from nexus.modules.chat.router import router
 from nexus.modules.chat.schemas import (
-    ConversationCreate,
-    ConversationDetail,
-    ConversationSummary,
-    ConversationUpdate,
-    MessageItem,
+    ConversationDetailResponse,
+    ConversationResponse,
+    CreateConversationRequest,
+    MessageResponse,
+    ResumeChatRequest,
     SendMessageRequest,
     SendMessageResponse,
 )
-from nexus.modules.chat.service import (
-    ConversationNotFoundError,
-    ConversationService,
-    build_context_window,
-)
+from nexus.modules.chat.service import ChatService, ConversationNotFoundError
 
 __all__ = [
+    "ChatRepository",
+    "ChatService",
     "Conversation",
-    "ConversationCreate",
-    "ConversationDetail",
+    "ConversationDetailResponse",
     "ConversationNotFoundError",
-    "ConversationService",
-    "ConversationSummary",
-    "ConversationUpdate",
+    "ConversationResponse",
+    "CreateConversationRequest",
     "Message",
-    "MessageItem",
+    "MessageResponse",
+    "ResumeChatRequest",
     "SendMessageRequest",
     "SendMessageResponse",
-    "build_context_window",
+    "get_chat_repository",
+    "get_chat_service",
     "router",
 ]

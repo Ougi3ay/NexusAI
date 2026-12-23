@@ -1,62 +1,65 @@
+from __future__ import annotations
+
 from datetime import datetime
-from decimal import Decimal
+from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, Field
+
+from nexus.modules.agent.schemas import InterruptPayload
+from nexus.modules.models.schemas import ToolCall
+from nexus.modules.rag.schemas import Citation
 
 
-class ConversationCreate(BaseModel):
-    title: str | None = Field(default=None, max_length=255)
-    default_model_id: UUID | None = None
-    system_prompt: str | None = None
-    metadata: dict[str, object] = Field(default_factory=dict)
-
-
-class ConversationUpdate(BaseModel):
-    title: str | None = Field(default=None, max_length=255)
-    default_model_id: UUID | None = None
-    system_prompt: str | None = None
-
-
-class ConversationSummary(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
-    id: UUID
-    title: str | None
-    default_model_id: UUID | None
-    system_prompt: str | None
-    created_at: datetime
-    updated_at: datetime
-
-
-class MessageItem(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
-    id: UUID
-    conversation_id: UUID
-    role: str
-    content: str
-    model_id: UUID | None
-    prompt_tokens: int
-    completion_tokens: int
-    cost_usd: Decimal
-    created_at: datetime
-
-
-class ConversationDetail(ConversationSummary):
-    messages: list[MessageItem] = Field(default_factory=list)
+class CreateConversationRequest(BaseModel):
+    title: str = Field(default="New Chat", min_length=1, max_length=255)
+    model_id: UUID | None = None
 
 
 class SendMessageRequest(BaseModel):
     content: str = Field(min_length=1)
     model_id: UUID | None = None
-    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
-    max_tokens: int | None = Field(default=None, ge=1, le=128_000)
-    max_context_tokens: int = Field(default=8_192, ge=256, le=200_000)
+    model_identifier: str | None = None
+    tool_names: list[str] | None = None
+    auto_bind_tools: bool = True
+    temperature: float = Field(default=0.3, ge=0.0, le=2.0)
+    max_tokens: int = Field(default=2048, ge=1, le=128_000)
+    use_agent: bool = True
+
+
+class ResumeChatRequest(BaseModel):
+    approved: bool
+    note: str | None = Field(default=None, max_length=500)
+
+
+class MessageResponse(BaseModel):
+    id: UUID
+    seq: int
+    role: Literal["system", "user", "assistant", "tool"]
+    content: str
+    tool_calls: list[ToolCall] = Field(default_factory=list)
+    tool_call_id: str | None = None
+    citations: list[Citation] = Field(default_factory=list)
+    created_at: datetime
+
+
+class ConversationResponse(BaseModel):
+    id: UUID
+    title: str
+    thread_id: str
+    model_id: UUID | None
+    status: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class ConversationDetailResponse(ConversationResponse):
+    messages: list[MessageResponse] = Field(default_factory=list)
 
 
 class SendMessageResponse(BaseModel):
-    conversation_id: UUID
-    user_message: MessageItem
-    assistant_message: MessageItem
-    used_fallback: bool = False
+    conversation: ConversationResponse
+    user_message: MessageResponse
+    assistant_message: MessageResponse
+    interrupt: InterruptPayload | None = None
+    extra_metadata: dict[str, Any] = Field(default_factory=dict)

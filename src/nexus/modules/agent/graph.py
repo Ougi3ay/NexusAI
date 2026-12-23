@@ -1,178 +1,172 @@
-from collections.abc import Awaitable, Callable
-from typing import Annotated, Any, TypedDict
+from __future__ import annotations
 
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
-from langgraph.checkpoint.base import BaseCheckpointSaver
+import json
+import uuid
+from typing import Any, TypedDict
+
 from langgraph.graph import END, START, StateGraph
-from langgraph.graph.message import add_messages
-from langgraph.graph.state import CompiledStateGraph
-from langgraph.types import interrupt
+from langgraph.types import Command, interrupt
 
-from nexus.modules.models.schemas import ChatTurn, CompletionRequest, CompletionResult
+from nexus.modules.models.schemas import ChatTurn, CompletionRequest, ToolCall
+from nexus.modules.models.service import ModelExecutionService
+from nexus.modules.tools.registry import ToolRegistry
+from nexus.modules.tools.service import ToolExecutionService
 
 
 class AgentState(TypedDict):
-    """Typed state persisted across LangGraph checkpoints."""
-
-    messages: Annotated[list[BaseMessage], add_messages]
-    system_prompt: str | None
-    step_count: int
-    max_steps: int
+    user_id: str
+    run_id: str
+    messages: list[dict[str, Any]]
+    model_id: str | None
+    model_identifier: str | None
+    tool_names: list[str] | None
+    auto_bind_tools: bool
+    temperature: float
     max_tokens: int
-    tokens_used: int
-    approval_keywords: list[str]
-    sensitive_action: str | None
-    approved: bool | None
-    error: str | None
-    final_response: str | None
+    max_steps: int
+    step_count: int
+    pending_tool_calls: list[dict[str, Any]]
+    last_output: str
+    interrupt_payload: dict[str, Any] | None
+    done: bool
 
 
-CompleteFn = Callable[[CompletionRequest], Awaitable[CompletionResult]]
+def _turns_from_state(raw_messages: list[dict[str, Any]]) -> list[ChatTurn]:
+    return [ChatTurn.model_validate(m) for m in raw_messages]
 
 
-def _build_turns(state: AgentState) -> list[ChatTurn]:
-    """Convert graph state messages and optional system prompt into provider-agnostic turns."""
-    turns: list[ChatTurn] = []
-    if state.get("system_prompt"):
-        turns.append(ChatTurn(role="system", content=str(state["system_prompt"])))
-
-    for msg in state["messages"]:
-        if isinstance(msg, HumanMessage):
-            role = "user"
-        elif isinstance(msg, AIMessage):
-            role = "assistant"
-        elif isinstance(msg, SystemMessage):
-            role = "system"
-        else:
-            role = "user"
-
-        content = msg.content if isinstance(msg.content, str) else str(msg.content)
-        turns.append(ChatTurn(role=role, content=content))
-
-    return turns
+def _parse_args(raw_json: str) -> dict[str, Any]:
+    try:
+        parsed = json.loads(raw_json or "{}")
+        return parsed if isinstance(parsed, dict) else {"value": parsed}
+    except json.JSONDecodeError:
+        return {"_raw": raw_json}
 
 
 def build_agent_graph(
     *,
-    complete_fn: CompleteFn,
-    checkpointer: BaseCheckpointSaver[Any] | None = None,
-) -> CompiledStateGraph[AgentState, None, AgentState, AgentState]:
-    """Build and compile the stateful single-agent StateGraph."""
+    model_service: ModelExecutionService,
+    tool_service: ToolExecutionService,
+    tool_registry: ToolRegistry,
+    checkpointer: Any,
+) -> Any:
+    """Compile the Nexus LangGraph agent with HITL approval interrupts."""
 
-    async def reason_node(state: AgentState) -> dict[str, object]:
-        next_step = state["step_count"] + 1
-        if next_step > state["max_steps"]:
-            return {
-                "step_count": next_step,
-                "error": f"Execution limit exceeded: max_steps ({state['max_steps']}) reached",
-            }
-        if state["tokens_used"] >= state["max_tokens"]:
-            return {
-                "step_count": next_step,
-                "error": f"Execution limit exceeded: max_tokens ({state['max_tokens']}) reached",
-            }
-
-        latest_user_text = ""
-        for msg in reversed(state["messages"]):
-            if isinstance(msg, HumanMessage):
-                latest_user_text = msg.content if isinstance(msg.content, str) else str(msg.content)
-                break
-
-        matched_keyword = next(
-            (kw for kw in state["approval_keywords"] if kw.lower() in latest_user_text.lower()),
-            None,
+    async def call_model(state: AgentState) -> dict[str, Any]:
+        user_id = uuid.UUID(state["user_id"])
+        run_id = uuid.UUID(state["run_id"])
+        req = CompletionRequest(
+            model_id=uuid.UUID(state["model_id"]) if state["model_id"] else None,
+            model_identifier=state["model_identifier"],
+            messages=_turns_from_state(state["messages"]),
+            temperature=state["temperature"],
+            max_tokens=state["max_tokens"],
         )
-        if matched_keyword and state.get("approved") is None:
+
+        result = await model_service.complete(
+            user_id,
+            req,
+            run_id=run_id,
+            tool_names=state["tool_names"],
+            auto_bind_tools=state["auto_bind_tools"],
+        )
+
+        assistant_turn = ChatTurn(
+            role="assistant",
+            content=result.content,
+            tool_calls=result.tool_calls,
+        )
+        updated_messages = [*state["messages"], assistant_turn.model_dump(mode="json")]
+
+        if not result.tool_calls:
             return {
-                "step_count": next_step,
-                "sensitive_action": latest_user_text,
+                "messages": updated_messages,
+                "pending_tool_calls": [],
+                "last_output": result.content,
+                "interrupt_payload": None,
+                "done": True,
             }
 
-        try:
-            result = await complete_fn(
-                CompletionRequest(
-                    messages=_build_turns(state),
-                    max_tokens=min(2048, max(64, state["max_tokens"] - state["tokens_used"])),
+        pending = [tc.model_dump(mode="json") for tc in result.tool_calls]
+        return {
+            "messages": updated_messages,
+            "pending_tool_calls": pending,
+            "last_output": result.content,
+            "step_count": state["step_count"] + 1,
+        }
+
+    async def execute_tools(state: AgentState) -> dict[str, Any]:
+        user_id = uuid.UUID(state["user_id"])
+        run_id = uuid.UUID(state["run_id"])
+        updated_messages = list(state["messages"])
+
+        for raw_tc in state["pending_tool_calls"]:
+            tc = ToolCall.model_validate(raw_tc)
+            args = _parse_args(tc.arguments_json)
+
+            try:
+                registered = tool_registry.get(tc.name)
+                requires_approval = registered.requires_approval
+            except Exception:
+                requires_approval = False
+
+            if requires_approval:
+                decision: Any = interrupt(
+                    {
+                        "tool_call_id": tc.id,
+                        "tool_name": tc.name,
+                        "arguments": args,
+                        "reason": f"Tool '{tc.name}' requires human approval before execution.",
+                    }
                 )
+                approved = bool(decision.get("approved")) if isinstance(decision, dict) else bool(decision)
+                note = decision.get("note") if isinstance(decision, dict) else None
+
+                if not approved:
+                    denied_msg = f"Tool execution rejected by user." + (f" Note: {note}" if note else "")
+                    tool_turn = ChatTurn(
+                        role="tool",
+                        tool_call_id=tc.id,
+                        content=json.dumps({"ok": False, "error": denied_msg}),
+                    )
+                    updated_messages.append(tool_turn.model_dump(mode="json"))
+                    continue
+
+            tool_res = await tool_service.execute(
+                user_id=user_id,
+                name=tc.name,
+                arguments=args,
+                run_id=run_id,
             )
-        except Exception as exc:
-            return {
-                "step_count": next_step,
-                "error": f"Model execution error: {exc}",
-            }
+            tool_turn = ChatTurn(
+                role="tool",
+                tool_call_id=tc.id,
+                content=json.dumps(tool_res.model_dump(mode="json"), default=str),
+            )
+            updated_messages.append(tool_turn.model_dump(mode="json"))
 
-        new_tokens = state["tokens_used"] + result.usage.total_tokens
         return {
-            "step_count": next_step,
-            "tokens_used": new_tokens,
-            "messages": [AIMessage(content=result.content)],
-            "final_response": result.content,
-            "error": None,
+            "messages": updated_messages,
+            "pending_tool_calls": [],
+            "interrupt_payload": None,
         }
 
-    def human_approval_node(state: AgentState) -> dict[str, object]:
-        decision = interrupt(
-            {
-                "reason": "Sensitive operation requires human approval",
-                "action": state.get("sensitive_action"),
-            }
-        )
-        approved = bool(decision.get("approved")) if isinstance(decision, dict) else bool(decision)
-        return {
-            "approved": approved,
-            "sensitive_action": None if approved else state.get("sensitive_action"),
-        }
-
-    async def recover_node(state: AgentState) -> dict[str, object]:
-        if state.get("approved") is False:
-            msg = "Action was not approved by human reviewer; task halted safely."
-            return {
-                "final_response": msg,
-                "messages": [AIMessage(content=msg)],
-            }
-
-        err = state.get("error") or "Unexpected agent error"
-        fallback_msg = f"Recovered from error: {err}. Please refine your request or try again."
-        return {
-            "final_response": fallback_msg,
-            "messages": [AIMessage(content=fallback_msg)],
-        }
-
-    def route_after_reason(state: AgentState) -> str:
-        if state.get("error"):
-            return "recover"
-        if state.get("sensitive_action") and state.get("approved") is None:
-            return "approval"
-        return "end"
-
-    def route_after_approval(state: AgentState) -> str:
-        if state.get("approved"):
-            return "reason"
-        return "recover"
+    def route_after_model(state: AgentState) -> str:
+        if state["done"] or not state["pending_tool_calls"]:
+            return END
+        if state["step_count"] >= state["max_steps"]:
+            return END
+        return "execute_tools"
 
     builder = StateGraph(AgentState)
-    builder.add_node("reason", reason_node)
-    builder.add_node("approval", human_approval_node)
-    builder.add_node("recover", recover_node)
-
-    builder.add_edge(START, "reason")
-    builder.add_conditional_edges(
-        "reason",
-        route_after_reason,
-        {
-            "approval": "approval",
-            "recover": "recover",
-            "end": END,
-        },
-    )
-    builder.add_conditional_edges(
-        "approval",
-        route_after_approval,
-        {
-            "reason": "reason",
-            "recover": "recover",
-        },
-    )
-    builder.add_edge("recover", END)
+    builder.add_node("call_model", call_model)
+    builder.add_node("execute_tools", execute_tools)
+    builder.add_edge(START, "call_model")
+    builder.add_conditional_edges("call_model", route_after_model, {"execute_tools": "execute_tools", END: END})
+    builder.add_edge("execute_tools", "call_model")
 
     return builder.compile(checkpointer=checkpointer)
+
+
+def make_resume_command(*, approved: bool, note: str | None = None) -> Command:
+    return Command(resume={"approved": approved, "note": note})

@@ -7,11 +7,13 @@ from sqlalchemy import (
     Boolean,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     LargeBinary,
     Numeric,
     String,
     Text,
+    UniqueConstraint,
     func,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
@@ -27,6 +29,9 @@ class LLMProvider(Base, TimestampMixin):
     """LLM provider configuration with Fernet-encrypted API key."""
 
     __tablename__ = "llm_providers"
+    __table_args__ = (
+        UniqueConstraint("user_id", "name", name="uq_llm_providers_user_name"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     user_id: Mapped[uuid.UUID | None] = mapped_column(
@@ -55,6 +60,9 @@ class LLMModel(Base, TimestampMixin):
     """Registered model entry with capability flags, pricing per 1k tokens, and fallback target."""
 
     __tablename__ = "llm_models"
+    __table_args__ = (
+        UniqueConstraint("provider_id", "model_identifier", name="uq_llm_models_provider_ident"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     provider_id: Mapped[uuid.UUID] = mapped_column(
@@ -85,8 +93,8 @@ class LLMModel(Base, TimestampMixin):
 
     provider: Mapped[LLMProvider] = relationship(back_populates="models")
     fallback_model: Mapped["LLMModel | None"] = relationship(
-        remote_side=[id],
-        uselist=False,
+        "LLMModel",
+        remote_side="LLMModel.id",
     )
 
 
@@ -94,6 +102,9 @@ class LLMUsageLog(Base):
     """Per-request token usage and cost accounting record."""
 
     __tablename__ = "llm_usage_logs"
+    __table_args__ = (
+        Index("ix_llm_usage_logs_user_created", "user_id", "created_at"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     user_id: Mapped[uuid.UUID] = mapped_column(
